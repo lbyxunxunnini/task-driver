@@ -772,7 +772,7 @@ def authorization_hash(payload):
 
 
 def independent_action_allowed(s):
-    """Permit wait-period work only when it is read-only or fully gated execution."""
+    """Allow read-only work while waiting and the current authorized step when blocked."""
     if s.get('independent_action_read_only') is True:
         scope = s.get('read_only_scope')
         action = s.get('independent_action')
@@ -785,6 +785,9 @@ def independent_action_allowed(s):
             isinstance(source, str) and bool(source.strip()) and
             any(isinstance(item, str) and item.strip() == action.strip() for item in allowed_actions)
         )
+    if (s.get('status') != 'blocked' or s.get('phase') != 'execution'
+            or s.get('scope_limited') or s.get('local_only_read_only')):
+        return False
     if not (
         s.get('analysis_complete') is True and
         isinstance(s.get('analysis_evidence'), str) and s['analysis_evidence'].strip() and
@@ -801,13 +804,15 @@ def independent_action_allowed(s):
     gates = s.get('gates')
     if not isinstance(gates, dict) or any(not gates.get(name) for name in GATES):
         return False
-    if validate_execution_entry(s) or validate_goal_tracking(s):
+    if not discussion_ready(s) or validate_execution_entry(s) or validate_goal_tracking(s):
+        return False
+    if any(op['blocks_next'] and op['status'] in ('running', 'unknown', 'failed')
+           for op in s.get('operations', [])):
         return False
     action = s.get('independent_action')
-    allowed_actions = s.get('execution_scope', {}).get('allowed_actions')
-    if not isinstance(allowed_actions, list) or not isinstance(action, str):
-        return False
-    return any(isinstance(item, str) and item.strip() == action.strip() for item in allowed_actions)
+    step = next((step for step in s['plan']['steps'] if step['status'] != 'done'), None)
+    return (step is not None and step['status'] in ('pending', 'in_progress')
+            and isinstance(action, str) and step['action'].strip() == action.strip())
 
 
 def goal_scope_requires_previous(s):

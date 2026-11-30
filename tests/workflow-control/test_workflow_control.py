@@ -292,7 +292,7 @@ class ControlTests(unittest.TestCase):
                                'side_effect': True, 'blocks_next': True}])
         self.assertEqual('check_operation', controller.route(s)['action'])
 
-    def test_waiting_read_only_check_does_not_release_unauthorized_independent_action(self):
+    def test_waiting_read_only_check_does_not_release_business_write(self):
         s = state(phase='execution', status='wait_tool', wait_reason='等待原作业', decisions=[],
                   plan={'presented': True, 'evidence': '计划消息'},
                   goals={'presented': True, 'evidence': '目标消息'},
@@ -308,7 +308,13 @@ class ControlTests(unittest.TestCase):
         s['plan']['steps'][0]['action'] = '修改业务文件'
         s['execution_scope']['allowed_actions'] = ['修改业务文件']
         refresh_execution(s)
-        self.assertEqual('修改业务文件', controller.route(s)['independent_action'])
+        for status in ('wait_tool', 'wait_user'):
+            with self.subTest(status=status):
+                s.update(status=status, wait_evidence='已发出的等待问题')
+                result = controller.route(s)
+                self.assertEqual(status, result['action'])
+                self.assertEqual(['原作业'], result['independent_checks'])
+                self.assertNotIn('independent_action', result)
 
     def test_read_only_verification_keeps_independent_action_without_execution_gates(self):
         s = state(phase='verification', status='wait_user', wait_reason='等待设备反馈',
@@ -3863,6 +3869,27 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
         s['execution_scope']['allowed_actions'] = ['第一步', '第二步']
         return refresh_execution(s)
 
+    def test_blocked_execution_can_only_offer_the_current_ready_step(self):
+        previous = self.execution()
+        previous['plan']['steps'][0] = {'id': 'S1', 'action': '第一步', 'status': 'in_progress'}
+        blocked = dict(previous, status='blocked', wait_reason='另一个外部事项受阻',
+                       independent_action='第二步')
+        code, result = self.cli('next', {'previous': previous, 'state': blocked})
+        self.assertEqual(0, code, result)
+        self.assertEqual('blocked', result['action'])
+
+        blocked['independent_action'] = '第一步'
+        code, result = self.cli('next', {'previous': previous, 'state': blocked})
+        self.assertEqual(0, code, result)
+        self.assertEqual('continue_local', result['action'])
+        self.assertEqual('第一步', result['next_action'])
+
+        blocked['operations'] = [dict(id='op1', reference='原写入作业', status='unknown',
+                                      side_effect=True, blocks_next=True)]
+        code, result = self.cli('next', {'previous': previous, 'state': blocked})
+        self.assertEqual(0, code, result)
+        self.assertEqual('blocked', result['action'])
+
     def renewal(self, previous):
         current = copy.deepcopy(previous)
         current.update(
@@ -4389,6 +4416,20 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
         for review, reply in [({'kind': 'tool_wait', 'semantic_review': {}}, '工具仍在运行。'),
                               (handoff('tool_wait'), '要继续等待吗？')]:
             self.assertTrue(controller.validate_discussion_final(self.waiting(), reply, review))
+
+    def test_discussion_blocker_stays_in_existing_route_until_rechecked(self):
+        blocked = self.waiting()
+        blocked.update(status='blocked', coverage_checked=False, wait_reason='接口资料访问失败')
+        code, result = self.cli('next', {'state': blocked})
+        self.assertEqual(0, code, result)
+        self.assertEqual('blocked', result['action'])
+        self.assertEqual(blocked['wait_reason'], result['reason'])
+
+        resumed = dict(blocked, status='continue', next_action='核对可访问的接口资料')
+        resumed.pop('wait_reason')
+        code, result = self.cli('next', {'previous': blocked, 'state': resumed})
+        self.assertEqual(0, code, result)
+        self.assertEqual('check_coverage', result['action'])
 
 
 if __name__ == '__main__':
