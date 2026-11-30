@@ -294,8 +294,7 @@ class InterruptionReturnTests(unittest.TestCase):
     def test_cli_delivers_and_archives_only_the_interruption_under_current_hold(self):
         previous = self.snapshot(dict(self.frame, return_instruction_source='用户：做完继续'))
         closed = dict(self.closed, revoked_return_sources=['用户：做完继续'])
-        for hold in [dict(status='paused', wait_reason='用户叫停原任务', discussion_question_waiver_source='用户：主任务暂停'),
-                     dict(scope_limited=True, scope_limited_source='用户：这轮只交付计算结果，不要再问')]:
+        for hold in [dict(status='paused', wait_reason='用户叫停原任务', discussion_question_waiver_source='用户：主任务暂停')]:
             with self.subTest(hold=hold):
                 active = dict(self.snapshot(closed), **hold)
                 self.assertEqual([], controller.validate_transition(previous, active))

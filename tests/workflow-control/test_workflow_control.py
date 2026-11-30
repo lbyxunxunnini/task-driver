@@ -185,6 +185,7 @@ def semantic_review(kind, decision_id=None, reviewer='main', status='pass', chec
     defaults = {
         'decision': {
             'target_is_current': True,
+            'source_meaning_preserved': True,
             'not_already_decided': True,
             'not_delegated': True,
             'answerable_now': True,
@@ -218,6 +219,18 @@ def semantic_review(kind, decision_id=None, reviewer='main', status='pass', chec
     }
     if decision_id is not None:
         result['decision_id'] = decision_id
+        result['question_basis'] = {
+            'behavior_scope': '从第二个入口恢复已有编辑记录',
+            'source': '原始需求第 2 节',
+            'observed_behavior': {
+                'scope': '从第二个入口恢复已有编辑记录',
+                'result': None,
+                'implementation': {'unavailable_reason': '测试中的第二个入口是新设计，尚未实现'},
+            },
+            'decision_trigger': {'kind': 'unresolved_requirement', 'source': '需求仅规定第一个入口'},
+            'requirement_source': '用户要求中断后可恢复进度',
+            'remaining_choice': '是否允许从第二个入口恢复，影响用户恢复编辑的方式',
+        }
     if reviewer == 'independent':
         result['review_id'] = 'review-test'
         result['authorization_source'] = '测试授权'
@@ -492,6 +505,23 @@ class ControlTests(unittest.TestCase):
         current = confirm_discussion_transition(dict(waiting, status='continue', phase='planning'))
         self.assertEqual([], controller.validate_transition(waiting, current))
 
+    def test_narrowed_goal_requires_a_newly_presented_closure_question(self):
+        original = wait_for_discussion_transition(state(
+            goal='交付 PDF 和 Word', decisions=[], confirmed_requirements=[report_requirement()]))
+        narrowed = dict(original, goal='只交付 PDF')
+        error = 'discussion transition must be reconfirmed after a material change'
+        self.assertIn(error, controller.validate_transition(original, narrowed))
+        waiting_for_material = dict(narrowed, status='wait_tool', wait_reason='还要核对 PDF 的样本',
+                                    wait_evidence='工具回执：样本查询已开始')
+        self.assertIn(error, controller.validate_transition(original, waiting_for_material))
+        waiting_for_material.pop('discussion_closure_question_source')
+        self.assertEqual([], controller.validate_transition(original, waiting_for_material))
+        no_old_handoff = dict(narrowed, status='continue')
+        for key in ('wait_evidence', 'discussion_closure_question_source'):
+            no_old_handoff.pop(key)
+        self.assertEqual([], controller.validate_transition(original, no_old_handoff))
+        self.assertEqual('request_plan_transition', controller.route(no_old_handoff)['action'])
+
     def test_pending_discussion_transition_can_resume_after_an_interruption(self):
         s = wait_for_discussion_transition(state(decisions=[]))
         reply = '保留链接的意思是沿用原地址。\n\n是否结束讨论并展示计划和目标？'
@@ -505,6 +535,13 @@ class ControlTests(unittest.TestCase):
         self.assertIn('discussion plan transition conflicts with next action: wait_user',
                       controller.validate_discussion_final(s, reply, handoff('plan_transition')))
 
+    def test_confirmed_discussion_closure_cannot_be_asked_again_after_an_interruption(self):
+        confirmed = confirm_discussion_transition(state(decisions=[]))
+        repeated = wait_for_discussion_transition(confirmed)
+        error = 'confirmed discussion closure cannot be presented as waiting for its answer'
+        self.assertIn(error, controller.validate(repeated))
+        self.assertEqual('repair_state', controller.route(repeated)['action'])
+
     def test_unresolved_discussion_cannot_get_final_permission_by_switching_to_planning(self):
         s = state(phase='planning')
         self.assertIn('first formal plan presentation requires confirmed discussion transition',
@@ -514,16 +551,19 @@ class ControlTests(unittest.TestCase):
                       controller.validate_discussion_final(
                           dict(waiting, phase='planning'), '正式计划和验收目标', None))
 
-    def test_only_an_explicitly_scoped_incomplete_draft_can_end_without_a_question(self):
-        source = '用户明确只交付标明缺口的讨论稿'
+    def test_scoped_incomplete_draft_must_continue_to_a_real_decision(self):
+        source = '用户要求先看标明缺口的讨论稿'
         s = state(scope_limited=True, scope_limited_source=source, plan_request_source=source)
-        reply = '讨论稿已说明当前存储方案的缺口。'
-        ordinary_waiver = handoff('waived')
-        self.assertTrue(controller.validate_discussion_final(s, reply, ordinary_waiver))
-        ordinary_waiver['semantic_review']['checks']['draft_only_scope'] = True
-        self.assertTrue(controller.validate_discussion_final(s, '稍后给你讨论稿。', ordinary_waiver))
-        ordinary_waiver['semantic_review']['checks']['incomplete_plan_delivered'] = True
-        self.assertEqual([], controller.validate_discussion_final(s, reply, ordinary_waiver))
+        s['decisions'][0]['question'] = '存储范围是本地还是云端？'
+        reply = '讨论稿里还需要明确存储范围。'
+        waived = handoff('waived')
+        waived['semantic_review']['checks'].update(draft_only_scope=True, incomplete_plan_delivered=True)
+        self.assertTrue(controller.validate_discussion_final(s, reply, waived))
+        self.assertEqual('present_incomplete_plan', controller.route(s)['action'])
+        decision = s['decisions'][0]
+        s['plan'].update(draft_presented=True, draft_evidence='带缺口的讨论稿', draft_for_request=source)
+        self.assertEqual([], controller.validate_discussion_final(
+            s, reply + '\n\n' + decision['question'], handoff('decision', decision['id'])))
 
     def test_old_plan_does_not_close_reopened_discussion(self):
         s = state(decisions=[], plan={'presented': True, 'evidence': '实际旧计划'},
@@ -558,15 +598,23 @@ class ControlTests(unittest.TestCase):
                 self.assertIn('formal plan display requires the preceding discussion or presentation state',
                               result['errors'])
 
-    def test_scoped_formal_plan_can_report_real_tool_wait_without_requesting_a_draft(self):
-        source = '用户本轮只要查完后的正式计划和目标'
-        s = state(status='wait_tool', wait_reason='查询仍运行', decisions=[],
-                  scope_limited=True, scope_limited_source=source, plan_request_source=source)
-        waiting = handoff('tool_wait')
+    def test_formal_plan_can_report_real_blocking_tool_wait(self):
+        s = state(status='wait_tool', wait_reason='查询仍运行', decisions=[])
         reply = '查询仍在运行，取得结果后接着核对方案。'
-        self.assertTrue(controller.validate_discussion_final(s, reply, waiting))
-        waiting['semantic_review']['checks']['formal_plan_only_wait'] = True
-        self.assertEqual([], controller.validate_discussion_final(s, reply, waiting))
+        self.assertTrue(controller.validate_discussion_final(s, reply, handoff('tool_wait')))
+        s['operations'] = [dict(id='probe', reference='平台查询', status='running',
+                                side_effect=False, blocks_next=True, evidence='作业仍在运行')]
+        self.assertTrue(controller.validate_discussion_final(s, reply, handoff('tool_wait')))
+        s['operations'][0]['next_dependency_evidence'] = '计划要求基于平台查询确认兼容范围'
+        self.assertEqual([], controller.validate_discussion_final(s, reply, handoff('tool_wait')))
+        previous = copy.deepcopy(s)
+        previous.update(plan_requested=False, plan_request_source='旧范围')
+        self.assertIn('new plan request requires current evidence before waiting for its draft',
+                      controller.validate_transition(previous, s))
+        self.assertTrue(controller.validate_discussion_final(s, reply, handoff('tool_wait'), previous=previous))
+        s['operations'][0]['next_dependency_evidence'] = '当前请求明确等平台查询完成后再给正式计划'
+        self.assertEqual([], controller.validate_transition(previous, s))
+        self.assertEqual([], controller.validate_discussion_final(s, reply, handoff('tool_wait'), previous=previous))
 
     def test_missing_or_previously_shown_plan_cannot_substitute_for_a_waiting_state(self):
         approved = confirm_discussion_transition(state(decisions=[]))
@@ -605,7 +653,7 @@ class ControlTests(unittest.TestCase):
         goal = '导出可阅读的报告'
         for payload, action in [
                 ({}, 'ask_goal'), ({'goal': goal}, 'confirm_understanding'),
-                ({'goal': goal, 'confirmation_source': '用户第 3 条确认报告目标'}, 'continue_analysis'),
+                ({'goal': goal, 'confirmation_source': '用户第 3 条确认报告目标'}, 'initialize_record'),
                 ({'confirmation_source': '孤立的答复'}, None), ({'goal': '   '}, None),
                 (state(phase='execution'), None)]:
             with self.subTest(payload=payload):
@@ -618,6 +666,27 @@ class ControlTests(unittest.TestCase):
                     self.assertTrue(result['question'].endswith('？'))
                 if action == 'confirm_understanding':
                     self.assertIn(goal, result['question'])
+                if action == 'initialize_record':
+                    self.assertEqual('analysis', result['state']['phase'])
+                    self.assertIn(goal, result['task_tree'])
+                    self.assertEqual(1, result['task_tree'].count('当前位置'))
+
+    def test_new_readonly_discussion_final_needs_the_previous_checked_state(self):
+        previous = controller.intake({'goal': '商定导出保留期限', 'confirmation_source': '用户确认目标'})['state']
+        question = '报告导出后保留几天？'
+        row = {'id': 'D1', 'status': 'pending', 'subject': '保留期限', 'question': question}
+        current = dict(previous, phase='discussion', coverage_checked=True, decisions=[row])
+        payload = {'state': current, 'draft_reply': question, 'discussion_handoff': handoff('decision', 'D1'),
+                   'discussion_record': {'read_only_source': '用户明确禁止写入'}}
+
+        def run_final():
+            process = subprocess.run([sys.executable, str(SCRIPT), 'final', '--state', '-'],
+                                     input=json.dumps(payload), capture_output=True, text=True)
+            return json.loads(process.stdout)
+
+        self.assertIn('discussion handoff requires the previously checked task state', run_final()['errors'])
+        payload['previous'] = previous
+        self.assertTrue(run_final()['ok'])
 
     def test_main_closure_cannot_hide_unregistered_proposal(self):
         final = handoff('plan_transition', reviewer='main')
@@ -1115,9 +1184,9 @@ class ControlTests(unittest.TestCase):
             local_done=True,
             discussion_question_waiver_source='用户要求本轮只解释且暂不追问',
         )
-        self.assertEqual([], controller.validate_discussion_final(
-            local_only, '已按你的要求解释。', handoff('waived')
-        ))
+        self.assertIn('discussion question waiver only applies to pause or completed task',
+                      controller.validate_discussion_final(
+                          local_only, '已按你的要求解释。', handoff('waived')))
         self.assertIn('discussion final reply required', controller.validate_discussion_final(
             local_only, '   ', handoff('waived')
         ))
@@ -1126,141 +1195,110 @@ class ControlTests(unittest.TestCase):
             discussion_question_waiver_source='',
         )))
 
-    def test_discussion_final_can_stop_for_explicit_round_scope(self):
-        s = state(
-            plan_requested=False,
-            scope_limited=True,
-            scope_limited_source='用户明确要求本轮只交付设计稿',
-        )
+    def test_legacy_scope_flags_cannot_stop_discussion_or_skip_plan_transition(self):
+        legacy = dict(scope_limited=True, scope_limited_source='模型把查资料误判成仅交付',
+                      local_only=True, local_only_read_only=True, local_done=True,
+                      local_only_source='用户：“帮我查一下”',
+                      discussion_question_waiver_source='模型判定不继续')
+        active = state(plan_requested=False, **legacy)
+        active['decisions'][0]['question'] = '存储范围是本地还是云端？'
+        self.assertEqual('resolve_pending', controller.route(active)['action'])
+        self.assertIn('discussion question waiver only applies to pause or completed task',
+                      controller.validate_discussion_final(active, '查证结果已交付。', handoff('waived')))
+        decision = active['decisions'][0]
         self.assertEqual([], controller.validate_discussion_final(
-            s, '设计稿已按本轮范围交付。', handoff('waived')
-        ))
-        self.assertEqual('scope_complete', controller.route(s)['action'])
-        presented = state(
-            plan_requested=False,
-            scope_limited=True,
-            scope_limited_source='用户明确要求本轮只交付设计稿',
-            plan={'presented': True, 'evidence': '计划'},
-            goals={'presented': True, 'evidence': '目标'},
-        )
-        self.assertEqual('scope_complete', controller.route(presented)['action'])
-        self.assertEqual([], controller.validate_discussion_final(
-            presented, '本轮指定内容已交付。', handoff('waived')
-        ))
-        local = state(
-            plan_requested=False,
-            scope_limited=True,
-            scope_limited_source='用户明确要求本轮只交付局部结果',
-            local_only=True,
-            local_done=True,
-        )
-        self.assertEqual('local_complete', controller.route(local)['action'])
-        self.assertEqual([], controller.validate_discussion_final(
-            local, '局部结果已交付。', handoff('waived')
-        ))
-        paused = state(
-            status='paused',
-            wait_reason='用户暂停',
-            plan_requested=False,
-            scope_limited=True,
-            scope_limited_source='用户明确要求本轮暂停',
-        )
-        self.assertEqual('paused', controller.route(paused)['action'])
-        self.assertEqual([], controller.validate_discussion_final(
-            paused, '已暂停。', handoff('waived')
-        ))
-        s.pop('scope_limited_source')
-        self.assertIn('scope limited source required', controller.validate(s))
+            active, '查证结果已交付。\n\n' + decision['question'], handoff('decision', decision['id'])))
+        ready = dict(active, decisions=[])
+        self.assertEqual('request_plan_transition', controller.route(ready)['action'])
+        self.assertTrue(controller.validate_discussion_final(ready, '局部结果已交付。', handoff('waived')))
 
-    def test_scope_limited_does_not_bypass_activity_or_waiting(self):
-        s = state(
-            status='wait_tool',
-            wait_reason='等待接口',
-            plan_requested=False,
-            scope_limited=True,
-            scope_limited_source='用户明确要求本轮只交付设计稿',
-        )
-        self.assertIn(
-            'discussion final cannot bypass active interruption or blocking state with scoped stop',
-            controller.validate_discussion_final(s, '设计稿已交付。', handoff('waived')),
-        )
-        interrupted = state(
-            plan_requested=False,
-            scope_limited=True,
-            scope_limited_source='用户明确要求本轮只交付设计稿',
-            interruptions=[interruption(status='complete', result_evidence='临时结果已交付',
-                                         resume_point={'status': 'continue', 'next_action': '返回原任务',
-                                                       'phase': 'discussion'})],
-        )
-        self.assertIn(
-            'discussion final cannot bypass active interruption or blocking state with scoped stop',
-            controller.validate_discussion_final(interrupted, '设计稿已交付。', handoff('waived')),
-        )
-        local = state(
-            plan_requested=False,
-            local_only=True,
-            local_done=False,
-            scope_limited=True,
-            scope_limited_source='用户明确要求本轮只交付设计稿',
-        )
-        self.assertIn(
-            'discussion final cannot bypass active interruption or blocking state with scoped stop',
-            controller.validate_discussion_final(local, '设计稿已交付。', handoff('waived')),
-        )
-        uncovered = state(
-            plan_requested=False,
-            coverage_checked=False,
-            scope_limited=True,
-            scope_limited_source='用户明确要求本轮只交付设计稿',
-        )
-        self.assertIn(
-            'discussion final cannot bypass active interruption or blocking state with scoped stop',
-            controller.validate_discussion_final(uncovered, '设计稿已交付。', handoff('waived')),
-        )
-        plan_only = state(
-            plan_requested=True,
-            plan_request_source='用户要求计划',
-            decisions=[],
-            scope_limited=True,
-            scope_limited_source='用户明确要求本轮只交付计划',
-        )
-        self.assertIn(
-            'discussion final cannot bypass active interruption or blocking state with scoped stop',
-            controller.validate_discussion_final(plan_only, '计划已交付。', handoff('waived')),
-        )
-
-    def test_scope_limited_waiver_cannot_persist_after_resume(self):
-        previous = state(
-            status='paused',
-            wait_reason='用户暂停',
-            plan_requested=False,
-            scope_limited=True,
-            scope_limited_source='用户明确要求本轮只交付设计稿',
-        )
+    def test_old_scope_does_not_replace_explicit_pause_or_resume(self):
+        previous = state(status='paused', wait_reason='用户明确要求暂停', plan_requested=False,
+                         decisions=[], scope_limited=True, scope_limited_source='旧记录',
+                         discussion_question_waiver_source='用户明确要求暂停')
+        self.assertEqual('paused', controller.route(previous)['action'])
+        self.assertEqual([], controller.validate_discussion_final(previous, '已暂停。', handoff('waived')))
         current = dict(previous, status='continue', resume_source='用户要求继续')
-        self.assertIn(
-            'scope limited waiver cannot persist across resume',
-            controller.validate_transition(previous, current),
-        )
-        continued = dict(current, status='continue')
-        next_turn = dict(continued, next_action='继续另一个事项')
-        self.assertEqual(
-            [],
-            controller.validate_transition(continued, continued),
-        )
-        self.assertIn(
-            'scope limited waiver cannot persist across resume',
-            controller.validate_transition(continued, next_turn),
-        )
-        decision_changed = copy.deepcopy(continued)
-        decision_changed['decisions'] = [
-            {'id': 'd1', 'subject': '范围', 'status': 'decided',
-             'value': '已选择', 'source': '用户回答'}
-        ]
-        self.assertIn(
-            'scope limited waiver cannot persist across resume',
-            controller.validate_transition(continued, decision_changed),
-        )
+        current.pop('discussion_question_waiver_source')
+        self.assertEqual([], controller.validate_transition(previous, current))
+        self.assertEqual('request_plan_transition', controller.route(current)['action'])
+
+    def test_pause_preserves_a_running_operation_and_requires_fresh_user_source(self):
+        legacy = '用户：“只要一张图”'
+        running = dict(id='probe', reference='平台查询', status='running',
+                       side_effect=False, blocks_next=True, evidence='查询回执仍在运行')
+        active = state(plan_requested=False, scope_limited=True, scope_limited_source=legacy,
+                       local_only=True, local_done=True, local_only_source=legacy,
+                       local_only_read_only=True, operations=[running])
+        paused = dict(active, status='paused', wait_reason='用户指定暂停',
+                      discussion_question_waiver_source=legacy)
+        self.assertIn('pausing discussion requires a new explicit pause source',
+                      controller.validate_transition(active, paused))
+        paused['discussion_question_waiver_source'] = '用户新消息：“查完先暂停”'
+        self.assertEqual([], controller.validate_transition(active, paused))
+        self.assertEqual([], controller.validate_discussion_final(paused, '已暂停。', handoff('waived')))
+        cleaned = dict(paused, scope_limited=False, local_only=False)
+        self.assertEqual([], controller.validate_transition(paused, cleaned))
+        self.assertEqual([running], cleaned['operations'])
+
+    def test_a_decision_requires_concrete_question_basis(self):
+        s = state(plan_requested=False)
+        s['decisions'][0]['question'] = '存储范围是本地还是云端？'
+        decision = s['decisions'][0]
+        review = handoff('decision', decision['id'])
+        reply = decision['question']
+        self.assertEqual([], controller.validate_discussion_final(s, reply, review))
+        basis = review['semantic_review']['question_basis']
+        for field in basis:
+            with self.subTest(field=field):
+                missing = copy.deepcopy(review)
+                missing['semantic_review']['question_basis'][field] = ' '
+                self.assertTrue(any('question_basis' in error for error in
+                                    controller.validate_discussion_final(s, reply, missing)))
+
+        observed = basis['observed_behavior']
+        observed['scope'] = '编辑页的其他入口'
+        self.assertIn('question_basis observation must identify the same entry, action, and state',
+                      controller.validate_discussion_final(s, reply, review))
+        observed['scope'] = basis['behavior_scope']
+        observed['result'] = '一个入口打开现有记录，另一个未提供恢复功能'
+        self.assertTrue(any('unavailable implementation requires result:null' in error
+                            for error in controller.validate_discussion_final(s, reply, review)))
+        with tempfile.TemporaryDirectory() as directory:
+            entry = Path(directory) / 'entry.txt'
+            entry.write_text('打开已保存记录\n继续编辑\n')
+            observed['implementation'] = {'kind': 'reference', 'path': str(entry), 'line': 1, 'quote': '继续编辑'}
+            self.assertIn('question_basis implementation quote does not match the cited file and line',
+                          controller.validate_discussion_final(s, reply, review))
+            observed['implementation']['line'] = 2
+            self.assertEqual([], controller.validate_discussion_final(s, reply, review))
+            observed['implementation']['kind'] = 'implemented'
+            self.assertTrue(any('current implementation does not establish a new choice' in error
+                                for error in controller.validate_discussion_final(s, reply, review)))
+            basis['decision_trigger'] = {'kind': 'requested_change', 'source': '用户明确要求改变第二个入口'}
+            self.assertEqual([], controller.validate_discussion_final(s, reply, review))
+            basis['decision_trigger']['kind'] = 'unresolved_requirement'
+            observed['implementation']['kind'] = 'incomplete'
+            self.assertIn('question_basis incomplete implementation requires the agreed result missing from this same entry and state',
+                          controller.validate_discussion_final(s, reply, review))
+            entry.write_text('打开已保存记录\nraise NotImplementedError("恢复入口未实现")\n')
+            observed['implementation']['quote'] = 'raise NotImplementedError("恢复入口未实现")'
+            observed['result'] = '第二入口进入后抛出未实现异常，没有恢复'
+            observed['gap'] = '已约定必须能从第二入口恢复记录，尚待决定恢复哪个快照'
+            gap_error = 'question_basis incomplete implementation requires a direct quote of the same-entry requirement not met'
+            self.assertIn(gap_error, controller.validate_discussion_final(s, reply, review))
+            observed['gap_requirement'] = dict(observed['implementation'])
+            self.assertIn(gap_error, controller.validate_discussion_final(s, reply, review))
+            observed['gap_requirement']['path'] = f'{entry.parent}/./{entry.name}'
+            self.assertIn(gap_error, controller.validate_discussion_final(s, reply, review))
+            requirement = Path(directory) / 'requirements.md'
+            requirement.write_text('从第二入口打开必须恢复已有记录。\n')
+            observed['gap_requirement'] = {'path': str(requirement), 'line': 1, 'quote': '此处可以恢复'}
+            self.assertIn(gap_error, controller.validate_discussion_final(s, reply, review))
+            observed['gap_requirement']['quote'] = '从第二入口打开必须恢复已有记录'
+            self.assertEqual([], controller.validate_discussion_final(s, reply, review))
+            observed['gap_requirement'] = {'user_quote': '用户：从第二入口打开时必须恢复已有记录。'}
+            self.assertEqual([], controller.validate_discussion_final(s, reply, review))
 
     def test_discussion_final_requires_semantic_review_and_matching_decision(self):
         s = state(plan_requested=False, decisions=[
@@ -1412,7 +1450,8 @@ class ControlTests(unittest.TestCase):
             handoff('plan_transition'),
         )
         self.assertIn('discussion plan transition conflicts with next action: handle_interruption', errors)
-        waiting = state(status='wait_tool', wait_reason='等待外部接口', plan_requested=False, decisions=[])
+        waiting = state(status='wait_tool', wait_reason='等待外部接口', wait_evidence='接口调用回执',
+                        plan_requested=False, decisions=[])
         errors = controller.validate_discussion_final(
             waiting,
             '接口仍在查询。\n\n是否结束讨论并开始展示正式计划与目标？',
@@ -1607,7 +1646,16 @@ class ControlTests(unittest.TestCase):
         }
         p = subprocess.run([sys.executable, str(SCRIPT), 'final', '--json', json.dumps(valid)],
                            capture_output=True, text=True, check=True)
-        self.assertTrue(json.loads(p.stdout)['ok'])
+        checked = json.loads(p.stdout)
+        self.assertTrue(checked['ok'])
+        self.assertEqual(valid['draft_reply'], checked['draft_reply'])
+        review = valid['discussion_handoff']['semantic_review']
+        del review['checks']['source_meaning_preserved']
+        p = subprocess.run([sys.executable, str(SCRIPT), 'final', '--json', json.dumps(valid)],
+                           capture_output=True, text=True)
+        self.assertNotEqual(0, p.returncode)
+        self.assertIn('discussion semantic review check failed: source_meaning_preserved',
+                      json.loads(p.stdout)['errors'])
         invalid = {
             'state': s,
             'discussion_record': READ_ONLY_RECORD,
@@ -1617,7 +1665,9 @@ class ControlTests(unittest.TestCase):
         p = subprocess.run([sys.executable, str(SCRIPT), 'final', '--json', json.dumps(invalid)],
                            capture_output=True, text=True)
         self.assertNotEqual(0, p.returncode)
-        self.assertFalse(json.loads(p.stdout)['ok'])
+        rejected = json.loads(p.stdout)
+        self.assertFalse(rejected['ok'])
+        self.assertNotIn('draft_reply', rejected)
         missing_reply = {'state': dict(s, phase='planning')}
         p = subprocess.run([sys.executable, str(SCRIPT), 'final', '--json', json.dumps(missing_reply)],
                            capture_output=True, text=True)
@@ -1646,7 +1696,9 @@ class ControlTests(unittest.TestCase):
         self.assertFalse(failed['ok'])
         self.assertIn('已确认的音高编辑交互', failed['errors'][0])
         payload['draft_reply'] += '\n\nG2：拖动音高控制柄时，音高随拖动改变。'
-        self.assertTrue(final()['ok'])
+        checked = final()
+        self.assertTrue(checked['ok'])
+        self.assertEqual(payload['draft_reply'], checked['draft_reply'])
 
     def test_formal_plan_final_respects_revision_and_supplement_routes(self):
         reply = 'G1：拖动音高控制柄时，音高随拖动改变。'
@@ -2243,18 +2295,16 @@ class ControlTests(unittest.TestCase):
         del s['execution_occurred']
         self.assertIn('execution_occurred must be explicitly true or false', controller.validate(s))
 
-    def test_current_request_draft_and_local_scope(self):
+    def test_current_draft_keeps_the_discussion_gate_with_legacy_local_flags(self):
         s = state(coverage_checked=False)
         self.assertEqual('present_incomplete_plan', controller.route(s)['action'])
         s['plan'].update(draft_presented=True, draft_evidence='上一轮已发送草案', draft_for_request=s['plan_request_source'])
         self.assertEqual('check_coverage', controller.route(s)['action'])
-        s.update(local_only=True, local_done=False, local_only_source='用户明确要求本轮只做局部任务',
+        s.update(local_only=True, local_done=True, local_only_source='旧本轮局部标记',
                  local_only_read_only=True)
-        self.assertEqual('continue_local', controller.route(s)['action'])
-        s['local_done'] = True
         self.assertEqual('check_coverage', controller.route(s)['action'])
         s['coverage_checked'] = True
-        self.assertEqual('local_complete', controller.route(s)['action'])
+        self.assertEqual('resolve_pending', controller.route(s)['action'])
 
     def test_wait_does_not_hide_independent_work(self):
         s = state(status='wait_user', wait_reason='等待回答', wait_evidence='已发出问题',
@@ -2622,6 +2672,13 @@ class ControlTests(unittest.TestCase):
                       'included':[{'id':'G1','kind':'changed','criterion':'目标','source':'测试需求'}],
                       'excluded': [], 'evidence_map': {'G1': [observed_evidence('计划与目标正文')]}}
         s['goal_scope_baseline'] = {'included':s['goals']['included'], 'excluded':[]}
+        self.assertIn('planned task must reach verification before completion', controller.validate(s))
+        self.assertEqual('repair_state', controller.route(s)['action'])
+        s.update(phase='verification', execution_occurred=False, read_only=True)
+        self.assertIn('plan and goal confirmation required before completion', controller.validate(s))
+        s['gates'].update(plan='用户确认正式计划', goals='用户确认验收目标')
+        self.assertNotEqual('complete', controller.route(s)['action'])
+        s['plan']['steps'][0].update(status='done', evidence='按计划核验文档与交付回执')
         self.assertEqual('complete', controller.route(s)['action'])
 
     def test_cannot_complete_before_coverage_check(self):
@@ -2979,6 +3036,23 @@ class ControlTests(unittest.TestCase):
         errors=controller.validate_transition(old,new)
         self.assertIn('removed decision requires source',errors)
         self.assertIn('changed scope requires reviewing retained authorizations',errors)
+
+    def test_discussion_cannot_drop_or_defer_a_pending_item_without_evidence(self):
+        current_item = {'id': 'd1', 'subject': '现有预览及待定保留时长', 'status': 'pending'}
+        later_item = {'id': 'd2', 'subject': '访问权限', 'status': 'pending'}
+        previous = state(decisions=[current_item, later_item], plan_requested=False)
+        current = dict(previous, decisions=[later_item])
+        self.assertIn('removed pending decision requires the source that resolved or replaced it: d1',
+                      controller.validate_transition(previous, current))
+        current['removed_decisions'] = {'d1': '用户明确取消本次保留时长的讨论'}
+        self.assertEqual([], controller.validate_transition(previous, current))
+
+        deferred = dict(current_item, blocks_plan=False, nonblocking_reason='本期采用已确认默认值')
+        current = dict(previous, decisions=[deferred, later_item])
+        self.assertIn('deferring a pending decision requires supporting evidence: d1',
+                      controller.validate_transition(previous, current))
+        deferred['detail_source'] = '需求第 2 节：本期沿用 30 天，统一调整留到后续方案'
+        self.assertEqual([], controller.validate_transition(previous, current))
 
     def test_transition_checks_old_plan_authority(self):
         previous=state(plan={'presented':True,'evidence':'旧计划'},gates={'plan':'旧确认','goals':'目标','execution':'旧执行授权'})
@@ -4363,6 +4437,7 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
 
     def waiting(self, **updates):
         return state(status='wait_tool', wait_reason='已查询原作业，仍在运行，等待下次观察',
+                     wait_evidence='工具事件：查询回执显示作业仍在运行',
                      plan_requested=False, decisions=[], **updates)
 
     def test_tool_wait_final_reports_wait_without_question_then_resumes(self):
@@ -4383,9 +4458,19 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
         self.assertEqual([], controller.validate_transition(waiting, resumed))
         self.assertEqual('request_plan_transition', controller.route(resumed)['action'])
 
-    def test_tool_wait_final_without_operation_list_does_not_require_fake_user_source(self):
+    def test_tool_wait_without_operation_list_requires_a_real_tool_reference(self):
+        waiting = self.waiting()
         self.assertEqual([], controller.validate_discussion_final(
-            self.waiting(), '接口仍在查询，保留当前状态等待结果。', handoff('tool_wait')))
+            waiting, '接口仍在查询，保留当前状态等待结果。', handoff('tool_wait')))
+        waiting.pop('wait_evidence')
+        self.assertEqual('repair_state', controller.route(waiting)['action'])
+        self.assertTrue(controller.validate_discussion_final(waiting, '等待结果。', handoff('tool_wait')))
+        previous = wait_for_discussion_transition(state(decisions=[]))
+        waiting.update(wait_evidence=previous['wait_evidence'],
+                       discussion_closure_question_source=previous['wait_evidence'])
+        self.assertIn('discussion tool wait cannot reuse a user question as tool evidence',
+                      controller.validate_transition(previous, waiting))
+        self.assertEqual('repair_state', controller.route(waiting)['action'])
 
     def test_tool_wait_cannot_hide_decisions_work_plan_requests_or_failures(self):
         cases = [
