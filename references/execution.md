@@ -29,6 +29,7 @@
 | 当前条件 | 必须动作 |
 |---|---|
 | deferred 工具需加载 schema | 有 ToolSearch 时必须分别加载 `ToolSearch query="select:TaskCreate"`、`ToolSearch query="select:TaskList"`、`ToolSearch query="select:TaskUpdate"`；其他宿主必须按实际发现机制加载 |
+| WorkBuddy 技能运行 | 必须先按 [WorkBuddy 适配](workbuddy-host.md) 核对本会话实际工具；只有目标/任务工具与 schema 确实可用时走宿主路径，否则按该模块记录证据并取得用户对降级跟踪的确认 |
 | 目标或计划工具报 `Invalid tool parameters` | 必须停止猜参，重新加载或核对 schema 后按定义重试一次，禁止重复重试；仍失败时必须停在当前阶段并说明错误，降级前必须取得用户对降级方式的确认。禁止计入目标修复次数 |
 | 目标管理能力可用且当前动作符合宿主限制与用户授权 | 必须按以上查询、复用和创建条件处理。聚合目标必须完整承载已确认的验收目标。使用任务列表时，每条目标必须对应一条任务，禁止为同一目标创建多条任务，禁止把工程目标或施工步骤建为任务 |
 | 任务列表创建前 | 必须先查询已有任务，再按已保存 ID 或原文匹配并复用对应任务，禁止重复创建 |

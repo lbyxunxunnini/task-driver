@@ -1,13 +1,26 @@
 ---
 slug: task-driver-user-88546431
 displayName: Task Driver
+display_name: 任务驱动
+display_name_en: Task Driver
 version: 1.4.3
-summary: 负责逐项讨论需求、输出含实施方案的计划、共同形成最终验收目标并创建目标执行；适配 deferred 目标工具并同步任务状态，异常先分类，只有可修复问题进入默认最多八次的修复循环。
+summary: "面向复杂任务，逐项讨论需求，明确实施方案和验收目标，取得授权后推进、验证和收口。提供 WorkBuddy 技能包及宿主能力核对与降级路径。"
 tags: [agent, workflow, task-management]
 license: MIT
 name: task-driver
 description: >-
-  面向复杂任务，仅由用户显式调用。用户消息以 tdr- / task-driver / /task-driver 开头时，必须立即调用任务驱动。禁止主动介入其他任务。
+  面向复杂任务，仅由用户显式调用。用户消息以 tdr- / task-driver / /task-driver 开头时，必须立即调用任务驱动。WorkBuddy 用户也可明确说“调用任务驱动”。简单问答、常规汇总和低风险小改动请使用宿主常规对话。禁止主动介入其他任务。
+description_zh: "面向需要澄清范围、确认方案或核对验收的复杂任务，由用户主动调用。轻量请求请使用常规对话；调用后进入完整的多轮流程，单轮交付不在适用范围内。"
+description_en: "Use Task Driver explicitly for complex tasks that need scope clarification, plan approval, or verifiable acceptance. Use normal chat for lightweight requests. Invoking Task Driver starts the full multi-turn workflow, so single-turn delivery is outside its scope."
+examples_zh:
+- "任务驱动：先和我确认这个跨模块需求的范围和验收目标，再给计划和实施方案"
+- "tdr- 帮我逐步推进这个跨模块改造，先讨论再执行"
+- "用任务驱动把这个线上问题按步骤排查、修复并复验"
+examples_en:
+- "Task Driver: clarify scope and acceptance criteria for this cross-module change before giving me a plan"
+- "Use Task Driver to coordinate this multi-system migration from discussion to verified delivery"
+- "Use Task Driver to investigate this production issue, agree on the fix, and verify the result"
+author: "lbyxunxunnini"
 ---
 
 # 任务驱动
@@ -24,7 +37,13 @@ description: >-
 
 以专业分析和逐项共同决策，把请求推进到可验证结果。环节、允许动作、转换和输出终点必须由主控决定。九个职责模块提供方法和证据，禁止自行切换状态。使用子代理必须遵守各阶段规则和宿主限制。
 
-禁止因任务复杂而自动启用。未调用的轻量任务必须按宿主常规方式处理。用户显式调用后必须按既有链路推进，禁止另设轻量模式。
+## 适用范围
+
+任务驱动适用于需要多轮澄清、决策、授权或验收的复杂任务。简单问答、常规汇总和低风险小改动应在宿主常规对话中完成；存在重要数据、权限或发布风险的任务应按实际风险判断。禁止因任务复杂而自动启用。用户显式调用后必须按既有链路推进，即使请求较简单，也可能需要多轮确认。轻量任务的单轮交付不在本技能的适用范围内。禁止另设轻量模式。
+
+## WorkBuddy 宿主适配
+
+首次在 WorkBuddy 运行、或宿主工具与技能安装路径发生变化时，必须先读取或复用[WorkBuddy 适配](references/workbuddy-host.md)，按其中已确认的能力和降级路径执行。WorkBuddy 文档只确认技能可从对话调用、`references/` 可读、`scripts/` 由 Bash 执行；目标/任务工具、原生选择器、子代理和后台任务不得假定存在，必须先查当前会话实际工具与 schema。禁止把“可能支持”写成已核实，禁止在缺少能力证据和用户确认时自行降级。该模块只定义宿主能力映射，不改变阶段、授权和完成门槛。
 
 ## 不可短路主控
 
@@ -37,7 +56,7 @@ description: >-
 - 执行确认前可以分析、只读调查、讨论，并按入口规则展示计划。首次进度说明必须明确当前阶段及还需确认执行。业务执行开始前禁止宣告已开始、修改业务文件、运行实施或有副作用的验证命令、创建业务交付产物或启动执行子代理。创建宿主目标或将目标更新为执行中也必须先获得针对已展示计划与目标的执行确认。
 - 计划必须包含可逐项推进的 `plan.steps`，每项必须有稳定的 `id`、`action` 和 `status`。状态必须为 pending / in_progress / done / blocked 之一。必须按固定顺序执行，前一项完成后才可开始下一项。每一步必须有实际完成证据，禁止提前勾选下一步。
 - `goals` 必须只保存验收结果。`included/excluded/evidence_map` 与 `plan.steps` 分属目标和进度，禁止互相替代。
-- 进入业务执行前必须携带上一状态运行 `scripts/workflow_control.py begin`。必须取得 `ok:true` 与 `execution_receipt` 才可开始第一项。当前回执必须与实际结构哈希一致。运行 `begin` 时禁止跳过活动插问、未核实操作或待处理步骤。
+- 进入业务执行前必须携带上一状态运行 `scripts/workflow_control.py begin`（WorkBuddy 下按[适配模块](references/workbuddy-host.md)解析实际安装路径）。必须取得 `ok:true` 与 `execution_receipt` 才可开始第一项。当前回执必须与实际结构哈希一致。运行 `begin` 时禁止跳过活动插问、未核实操作或待处理步骤。
 - 目标、计划、执行授权、执行范围、独立复核设置或目标跟踪方式变化后，必须更新受影响状态、取得新的用户来源并重新运行 begin。禁止继续使用失效的旧回执。
 - 计划步骤新增、删除、重排或动作变化时，必须记录 `plan_revision_source`。已开始执行后改变范围或跟踪方式时，必须记录 `execution_reset_source` 并重新 begin，禁止把 `execution_begun` 静默改回 false。
 - 重新 begin 时，`previous` 必须使用变更前最后一份有效执行快照。核对原回执及当前授权后，必须保留编号、动作、状态与证据均未变化的已完成或进行中步骤。禁止重做有效的已完成部分。没有有效原执行快照时，禁止凭摘要补造进度。
@@ -56,6 +75,7 @@ description: >-
 
 | 当前需要 | 方法的唯一位置 | 交回主控的内容 |
 |---|---|---|
+| 确认 WorkBuddy 宿主能力、脚本路径与降级方式 | [WorkBuddy 适配](references/workbuddy-host.md) | 实际工具与 schema、脚本入口、降级方式及来源 |
 | 理解请求、调查事实或范围变化 | [调查分析](references/analysis.md) | 事实、依据、方案与依赖 |
 | 形成问题、处理用户回答、判断讨论闭合 | [讨论决策](references/discussion.md) | 有效决定、未决项、覆盖结果 |
 | 编制或修改计划、核对用户要求的详细设计 | [计划设计](references/planning.md) | 实施方案、设计及缺口 |
@@ -100,7 +120,7 @@ description: >-
 
 ## 固定链路
 
-确认目标理解 → 分析 → 讨论闭合 → 同轮展示编号计划与验收目标并取得内容确认 → 取得该范围的执行授权，核对独立复核设置与目标跟踪方式 → 查询并复用或创建宿主 Goal，或取得有效的降级跟踪确认 → 运行 execution begin 取得回执 → 按编号步骤执行并标记 → 验证 → 审查及必要修复 → 达成必要交付、验收和已开启的独立复核条件 → 完成。
+确认目标理解 → 分析 → 讨论闭合 → 同轮展示编号计划与验收目标并取得内容确认 → 取得该范围的执行授权，核对独立复核设置与目标跟踪方式 → 查询并复用或创建宿主 Goal（WorkBuddy 的宿主判定按[适配模块](references/workbuddy-host.md)执行），或取得有效的降级跟踪确认 → 运行 execution begin 取得回执 → 按编号步骤执行并标记 → 验证 → 审查及必要修复 → 达成必要交付、验收和已开启的独立复核条件 → 完成。
 
 这是依赖关系。已确认的条件有记录来源且未变化时必须复用。发生变化时必须只重开受影响部分。讨论和展示必须参照[入口规则](#接到任务后的第一步)与[展示策略](#展示与确认策略)，各阶段必须遵守有效委托和用户范围。讨论时必须先核对并沿用已定要求，以及用户明确要求保留且已核实的行为。禁止将与其冲突的方案作为待选项。用户要求变更或新旧要求确有冲突时，必须说明冲突并讨论受影响部分。依据充分时，同一场景必须先交付有依据的建议，再讨论用户仍需决定的取舍，包括会改变交付的使用偏好。覆盖和决定的核对见[讨论模块](references/discussion.md#讨论完成门禁)。
 
@@ -156,9 +176,9 @@ description: >-
 
 计划展示必须包含按顺序编号的 `plan.steps`，每一步必须记录预期动作和待执行状态。目标展示必须包含 `goals.included`、`goals.excluded` 和 `goals.evidence_map`。禁止以步骤完成代替目标达成证据。
 
-创建或复用宿主 Goal 必须单独记录。宿主可用时必须有实际 `goal_tracking_mode=host`、`goal_tracking_host_id` 和 `goal_tracking_host_receipt`，并按[宿主目标工具协议](references/execution.md#宿主目标工具协议)逐项写入已确认的通过条件，核对实际读回的正文。必须有工具或宿主不可用证据才能用 `plan` 或 `conversation`。降级必须记录稳定的 `goals.local_goal_id`、原因、能力证据和用户确认来源。禁止将“没有明确创建请求”“模型不确定”或“脚本失败”记作不可用。
+创建或复用宿主 Goal 必须单独记录；WorkBuddy 下必须先按[适配模块](references/workbuddy-host.md)确认目标/任务工具是否实际可用。宿主可用时必须有实际 `goal_tracking_mode=host`、`goal_tracking_host_id` 和 `goal_tracking_host_receipt`，并按[宿主目标工具协议](references/execution.md#宿主目标工具协议)逐项写入已确认的通过条件，核对实际读回的正文。必须有工具或宿主不可用证据才能用 `plan` 或 `conversation`。降级必须记录稳定的 `goals.local_goal_id`、原因、能力证据和用户确认来源。禁止将“没有明确创建请求”“模型不确定”或“脚本失败”记作不可用。
 
-需要用户验收且当前宿主开放并允许调用原生选择器时，必须用选择器提供两项。**符合预期，确认完成**和**不符合预期，继续讨论**。选择器不可用时必须按[原生适配](references/faq.md#原生选择器怎样使用)降级为正文选项，禁止仅用文字选项替代可用工具。用户确认完成后必须按完成门槛收口。用户选择继续讨论时必须保留原任务，并询问“哪一点与你的预期不一致？”。用户已说明差异时必须直接分析并继续推进，禁止重复询问。
+需要用户验收且当前宿主开放并允许调用原生选择器时，必须用选择器提供两项；WorkBuddy 下必须先按[适配模块](references/workbuddy-host.md)查当前会话是否开放该工具。**符合预期，确认完成**和**不符合预期，继续讨论**。选择器不可用时必须按[原生适配](references/faq.md#原生选择器怎样使用)降级为正文选项，禁止仅用文字选项替代可用工具。用户确认完成后必须按完成门槛收口。用户选择继续讨论时必须保留原任务，并询问“哪一点与你的预期不一致？”。用户已说明差异时必须直接分析并继续推进，禁止重复询问。
 
 进入计划阶段必须遵守[入口规则](#接到任务后的第一步)。用户明确限定本轮只展示其中一项或禁止展示另一项时，禁止单独展示。必须说明正式计划与验收目标需要一起展示，并等待用户调整限定。合并展示时，方案和结果必须清晰，通过条件必须已无待决项，权限和风险必须明确且同轮可理解。有缺口时必须先补齐，或按用户要求交付标明缺口的草案。禁止将展示视为内容确认或执行许可。
 
@@ -190,7 +210,7 @@ description: >-
 
 讨论中的局部请求完成后，按[阶段转换](#阶段转换)交付本轮结果，处理返回、暂停或限定。实际接回原任务时，核对有效决定及剩余事项，再按当前阶段推进。仅有阶段标记、总结或继续的承诺不算续接。
 
-发现、依据、计划、目标和结果必须在正常正文交付。禁止用内部推理、工具参数或折叠过程代替正文，禁止展示内部状态转储。中文必须自然表达。同步选择器进入等待前必须交付决策内容。使用异步选择器或无工具时，必须在最终正文完整交付。首次适配必须按[原生选择器](references/faq.md#原生选择器怎样使用)处理，选择器不可用时必须降级为正文。禁止猜参数或冒称界面已验证。
+发现、依据、计划、目标和结果必须在正常正文交付。禁止用内部推理、工具参数或折叠过程代替正文，禁止展示内部状态转储。中文必须自然表达。同步选择器进入等待前必须交付决策内容。使用异步选择器或无工具时，必须在最终正文完整交付。在 WorkBuddy 首次使用选择器前，必须按[WorkBuddy 适配](references/workbuddy-host.md)核对宿主能力。所有宿主均按[原生选择器](references/faq.md#原生选择器怎样使用)处理，选择器不可用时必须降级为正文。禁止猜参数或冒称界面已验证。
 
 ## 任务规模与拆分边界
 

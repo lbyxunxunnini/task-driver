@@ -11,9 +11,10 @@
 - 涉及权限、费用、发布、分支、提交、合并、删除或覆盖重要文件。
 - 用户要求先计划、先澄清或完整推进。
 
-通常不必调用，按宿主常规方式处理：
+以下轻量任务请直接使用宿主的常规对话：
 
 - 简单问答。
+- 口径已明确的常规汇总。
 - 只需要执行一个安全命令。
 - 单文件低风险小改动，且用户明确要求直接改。
 
@@ -24,7 +25,7 @@
 
 选择器只决定是否采用 Skill。禁止因此增加用户阶段。无论是否采用，都禁止伪造验收目标或越权执行。额外动作必须先取得授权。
 
-用户显式调用后必须沿用完整流程，禁止另设轻量模式。
+**调用前请确认你需要完整流程。** 显式调用后，任务驱动会按复杂任务的方式推进，即使请求较简单，也可能需要多轮澄清和确认。轻量任务的快速响应、单轮答复与立即执行不在本技能的适用及验收范围内。
 
 ## 能力边界与环境适配
 
@@ -70,6 +71,18 @@ task-driver ...
 ```text
 tdr- 先和我讨论登录页按钮错位的修复范围，再形成计划并执行
 ```
+
+## WorkBuddy 技能包
+
+本目录同时按 [WorkBuddy 技能结构](https://open.workbuddy.cn/docs/skill) 组织：`SKILL.md` 的 frontmatter 含双语展示字段，`references/` 与 `templates/` 按需读取，`scripts/` 由 Bash 执行。适用范围与其他宿主一致，仅在用户明确调用时进入复杂任务流程。目标、原生选择器和子代理等能力应按 [WorkBuddy 适配](references/workbuddy-host.md) 核对当前会话。
+
+构建交付包：
+
+```bash
+bash scripts/build-workbuddy-package.sh
+```
+
+输出 `dist/task-driver-workbuddy-v1.4.3.zip`，只含 `SKILL.md`、`references/`、运行脚本和 `templates/`。宿主行为需通过真实对话核对。
 
 ## 文档导航
 
@@ -175,4 +188,4 @@ git diff --check
 
 在本项目 Git 工作区运行 `bash scripts/build-package.sh`，生成独立临时目录并检查包内文档链接、对话契约、状态控制测试和版本元数据。输出目录可用于后续发布；此命令不提交、不上传。
 
-包包含 `SKILL.md`、`README.md`、`VERSION.md`、`.skillhub.json`、`CHANGELOG.md`、`references/`、`scripts/` 和 `tests/`。脚本复制这些范围内已跟踪文件的当前工作区内容及打包脚本自身，不包含本地规则、任务记录或演示。新增配套文件必须先纳入 Git 跟踪，再构建。必须检查实际包目录，禁止用源码检查代替。
+包包含 `SKILL.md`、`README.md`、`VERSION.md`、`.skillhub.json`、`CHANGELOG.md`、`references/`、`scripts/`、`templates/` 和 `tests/`。脚本复制这些范围内已跟踪文件的当前工作区内容及打包脚本自身，不包含本地规则、任务记录或演示。新增配套文件必须先纳入 Git 跟踪，再构建。必须检查实际包目录，禁止用源码检查代替。

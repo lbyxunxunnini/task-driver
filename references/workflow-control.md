@@ -73,7 +73,7 @@ python3 /absolute/path/task-driver/scripts/discussion_record.py finalize --proje
 
 ### 新任务开场 intake
 
-主控收到新任务时先调用 `python3 /absolute/path/task-driver/scripts/workflow_control.py intake --state -`，从标准输入传入开场信息。此时还没有阶段状态。按返回动作组织当前一问并等待：首次复述整体理解；已经有部分明确答复时，仅核对仍影响交付的关系，不重复全部目标。`goal` 填核对后的完整理解，保留本轮补充涉及的原限定及其承接结果，不能先省略限定再登记确认。`confirmation_source` 只能在完整答复与上一问核对后填写，不能只摘一个肯定词而忽略同条补充；无法明确承接时仍停在理解核对，不将自行改写的目标当成已确认目标。
+主控收到新任务时，从实际技能包根目录解析 `scripts/workflow_control.py` 的绝对路径，再调用 `python3 "$skill_root/scripts/workflow_control.py" intake --state -`，从标准输入传入开场信息。`skill_root` 指实际安装的技能包根目录，当前工作目录可保留为业务项目。WorkBuddy 按[宿主适配](workbuddy-host.md)定位该目录。此时还没有阶段状态。按返回动作组织当前一问并等待：首次复述整体理解；已经有部分明确答复时，仅核对仍影响交付的关系，不重复全部目标。`goal` 填核对后的完整理解，保留本轮补充涉及的原限定及其承接结果，不能先省略限定再登记确认。`confirmation_source` 只能在完整答复与上一问核对后填写，不能只摘一个肯定词而忽略同条补充；无法明确承接时仍停在理解核对，不将自行改写的目标当成已确认目标。
 
 | 实际已知的信息 | 输入示例 | 主控下一动作 |
 | --- | --- | --- |

@@ -12,6 +12,7 @@ __pycache__/
 
 # 本地测试报告、回放记录和生成产物不纳入版本控制
 /reports/
+/dist/
 
 # 本地项目记忆与会话索引
 .project-context/

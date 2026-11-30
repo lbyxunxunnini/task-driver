@@ -13,7 +13,7 @@ import sys
 
 destination = Path(sys.argv[1])
 entries = ['SKILL.md', 'README.md', 'VERSION.md', '.skillhub.json',
-           'CHANGELOG.md', 'references', 'scripts', 'tests']
+           'CHANGELOG.md', 'references', 'scripts', 'templates', 'tests']
 tracked = subprocess.check_output(['git', 'ls-files', '-z', '--', *entries])
 files = {Path(name.decode()) for name in tracked.split(b'\0') if name}
 files.add(Path('scripts/build-package.sh'))
