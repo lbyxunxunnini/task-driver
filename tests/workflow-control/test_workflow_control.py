@@ -651,9 +651,29 @@ class ControlTests(unittest.TestCase):
 
     def test_intake_cli_routes_before_analysis_without_discussion_state(self):
         goal = '导出可阅读的报告'
+        question = f'我理解你的目标是「{goal}」，对吗？'
+        approved = {'question': question, 'answer': (
+            '理解准确，上一步和这一步的理解目前都准确。'
+            '另外，为什么之前没有对齐目标就进入讨论阶段？')}
         for payload, action in [
                 ({}, 'ask_goal'), ({'goal': goal}, 'confirm_understanding'),
-                ({'goal': goal, 'confirmation_source': '用户第 3 条确认报告目标'}, 'initialize_record'),
+                ({'goal': goal, 'confirmation_source': approved}, 'initialize_record'),
+                ({'goal': goal, 'confirmation_source': '用户第 3 条确认报告目标'}, None),
+                ({'goal': goal, 'confirmation_source': {**approved, 'answer':
+                    '把这些问题都梳理清楚，然后我再跟你确认。\n另外，还要补一项。'}}, 'confirm_understanding'),
+                ({'goal': goal, 'confirmation_source': {**approved, 'answer':
+                    '可以，先帮我查一下底部弹窗，等查完我再跟你确认。'}}, 'confirm_understanding'),
+                ({'goal': goal, 'confirmation_source': {**approved, 'answer':
+                    '可以，先看一下实际情况。'}}, 'confirm_understanding'),
+                ({'goal': goal, 'confirmation_source': {**approved, 'answer':
+                    '先往下讨论。'}}, 'confirm_understanding'),
+                ({'goal': goal, 'confirmation_source': {**approved, 'answer':
+                    '另外，请查一下图标禁用颜色。'}}, 'confirm_understanding'),
+                ({'goal': goal, 'confirmation_source': {'question': f'{goal}。可以先查文件吗？',
+                                                        'answer': '可以。'}}, 'confirm_understanding'),
+                ({'goal': goal, 'confirmation_source': {**approved, 'answer':
+                    '目标理解准确，实施方案等你写完我再确认。'}}, 'initialize_record'),
+                ({'goal': goal + '并发送给客户', 'confirmation_source': approved}, 'confirm_understanding'),
                 ({'confirmation_source': '孤立的答复'}, None), ({'goal': '   '}, None),
                 (state(phase='execution'), None)]:
             with self.subTest(payload=payload):
@@ -665,14 +685,86 @@ class ControlTests(unittest.TestCase):
                 if action in ('ask_goal', 'confirm_understanding'):
                     self.assertTrue(result['question'].endswith('？'))
                 if action == 'confirm_understanding':
-                    self.assertIn(goal, result['question'])
+                    self.assertIn(payload['goal'], result['question'])
+                    self.assertNotIn('state', result)
+                    self.assertNotIn('task_tree', result)
                 if action == 'initialize_record':
                     self.assertEqual('analysis', result['state']['phase'])
+                    self.assertEqual(question, result['state']['task_intake']['confirmation_question'])
+                    self.assertEqual(payload['confirmation_source']['answer'],
+                                     result['state']['task_intake']['confirmation_source'])
                     self.assertIn(goal, result['task_tree'])
                     self.assertEqual(1, result['task_tree'].count('当前位置'))
 
+    def test_resolved_waiting_decision_cannot_keep_old_wait(self):
+        question = '有草稿时要先弹窗吗？'
+        before = state(status='wait_user', wait_reason='等待重进规则', wait_evidence=question,
+                       plan_requested=False,
+                       decisions=[{'id': 'D8', 'subject': '重进规则', 'status': 'pending', 'question': question}])
+        answered = dict(before, decisions=[dict(before['decisions'][0], status='decided',
+                                                value='有草稿先弹窗', source='用户确认有草稿先弹窗')])
+        error = 'discussion wait is obsolete: update the next action from the resolved decision'
+        self.assertIn(error, controller.validate_transition(before, answered))
+        self.assertIn(error, controller.validate(dict(answered, wait_decision_id='D8')))
+        self.assertEqual('request_plan_transition', controller.route(dict(answered, status='continue'))['action'])
+        self.assertEqual('paused', controller.route(dict(answered, status='paused'))['action'])
+
+    def test_authorization_handoff_checks_real_missing_gates_without_overriding_revision(self):
+        gates = dict.fromkeys(controller.GATES)
+        gates.update(plan='用户确认计划', goals='用户确认目标')
+        current = state(phase='planning', decisions=[], plan_requested=False, gates=gates,
+                        plan={'presented': True, 'evidence': '旧计划'},
+                        goals={'presented': True, 'evidence': '旧目标'})
+        cases = [
+            (None, None, ['execution', 'subagents']),
+            ('已授权开工', None, ['subagents']),
+            (None, '已开启复核', ['execution']),
+            ('已授权开工', '已开启复核', []),
+        ]
+        for execution, subagents, missing in cases:
+            s = dict(current, gates=dict(gates, execution=execution, subagents=subagents))
+            routed = controller.route(s)
+            self.assertEqual(missing, routed['authorization_missing'])
+            reply = '\n'.join(f'{i}. **{label}**（推荐）' if i == 1 else f'{i}. {label}'
+                              for i, label in enumerate(routed['authorization_options'], 1))
+            self.assertEqual([], controller.validate_plan_final(s, reply, {}, routed))
+            if missing:
+                self.assertTrue(controller.validate_plan_final(
+                    s, '回复开始，我会安排独立复核。', {}, routed))
+        options = controller.route(current)['authorization_options']
+        reply = '\n'.join(f'{i}. {label}' for i, label in enumerate(options, 1))
+        self.assertTrue(controller.validate_plan_final(
+            current, reply + '\n独立复核先保留待完成。', {}, controller.route(current)))
+        mandatory = dict(current, independent_review_required_source='适用规则明确要求独立审查')
+        self.assertTrue(controller.validate_plan_final(mandatory, reply, {}, controller.route(mandatory)))
+        self.assertEqual([], controller.validate_plan_final(
+            mandatory, reply + '\n缺少独立审查证据时，只交付阶段结果。', {}, controller.route(mandatory)))
+        coverage = [{'source': '用户要求', 'trigger': '单击导出', 'expected': '生成 PDF'}]
+        self.assertEqual([], controller.validate_plan_final(
+            current, '单击导出，生成 PDF。', {'plan_coverage': coverage}, controller.route(current)))
+        self.assertNotIn('authorization_missing', controller.route(dict(current, scope_limited=True)))
+
+    def test_authorization_evidence_distinguishes_start_review_and_combined_option(self):
+        options = controller.AUTHORIZATION_OPTIONS[('execution', 'subagents')]
+        menu = '\n'.join(f'{i}. {label}' for i, label in enumerate(options, 1))
+        s = {'gates': {'execution': '用户答复 A', 'subagents': '用户答复 A'},
+             'execution_scope': {'subagent_policy': {'execution': 'disabled', 'review': 'enabled'}}}
+        s['authorization_evidence'] = dict.fromkeys(
+            ('execution', 'subagents'), {'source': '用户答复 A', 'answer': '开始'})
+        self.assertEqual(['subagents answer does not authorize the recorded action'],
+                         controller.validate_authorization_evidence(s))
+        s['authorization_evidence'] = dict.fromkeys(
+            ('execution', 'subagents'), {'source': '用户答复 A', 'answer': '1', 'prompt': menu})
+        self.assertEqual([], controller.validate_authorization_evidence(s))
+        s['authorization_evidence']['subagents'] = {'source': '用户答复 B', 'answer': '开启独立复审'}
+        self.assertTrue(controller.validate_authorization_evidence(s))
+        s['gates']['subagents'] = '用户答复 B'
+        self.assertEqual([], controller.validate_authorization_evidence(s))
+
     def test_new_readonly_discussion_final_needs_the_previous_checked_state(self):
-        previous = controller.intake({'goal': '商定导出保留期限', 'confirmation_source': '用户确认目标'})['state']
+        goal = '商定导出保留期限'
+        previous = controller.intake({'goal': goal, 'confirmation_source': {
+            'question': f'我理解你的目标是「{goal}」，对吗？', 'answer': '对。'}})['state']
         question = '报告导出后保留几天？'
         row = {'id': 'D1', 'status': 'pending', 'subject': '保留期限', 'question': question}
         current = dict(previous, phase='discussion', coverage_checked=True, decisions=[row])

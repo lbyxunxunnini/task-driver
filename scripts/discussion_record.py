@@ -215,6 +215,13 @@ def merge_patch(previous, patch):
                     raise ValueError('new decision requires its subject')
                 records.append(deepcopy(update))
                 by_id[ident] = records[-1]
+    waiting_id = previous.get('wait_decision_id')
+    if (waiting_id and state.get('status') == 'wait_user' and
+            any(row['id'] == waiting_id and row.get('status') != 'pending'
+                for row in state.get('decisions', []))):
+        state['status'] = 'continue'
+    if state.get('status') != 'wait_user':
+        state.pop('wait_decision_id', None)
     # A response being prepared is not evidence of its delivery.
     if state.get('status') == 'continue':
         for key in ('wait_evidence', 'wait_reason', 'discussion_closure_question_source'):

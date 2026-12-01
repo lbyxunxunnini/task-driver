@@ -25,6 +25,23 @@ COMPLETION_BASES = {'evidence', 'user_requested'}
 GOAL_TRACKING_MODES = {'host', 'plan', 'conversation', 'unavailable'}
 GOAL_TRACKING_FALLBACK_MODES = {'plan', 'conversation'}
 STEP_STATUSES = {'pending', 'in_progress', 'done', 'blocked'}
+INTAKE_ASSENT = re.compile(
+    r'(?:^|[，,。；;！!\n])\s*(?:是(?:的|这样)?|对(?:的)?|正确|准确|没错|没问题|就是这个意思|'
+    r'(?:我)?(?:确认|同意)(?:这个|上述|该)?(?:目标|范围|理解)|'
+    r'(?:目标(?:理解)?|(?:你的|这个|上述)?理解|(?:这个|上述)?范围)(?:是|都)?(?:没问题|准确|正确|对了?)|'
+    r'yes|correct|exactly|agreed)(?=$|[，,。；;！!\n\s])', re.IGNORECASE
+)
+INTAKE_CONFIRMATION_DEFERRED = re.compile(
+    r'(?:再(?:跟你|和你|由我|来)?|还没(?:有)?|尚未|暂(?:时)?不)(?:正式)?确认'
+    r'|(?:目标|范围|理解)(?:还|仍|仍然)?(?:不对|不准确|不正确|有误|待确认)'
+    r'|\b(?:not (?:yet )?(?:confirmed|correct)|confirm (?:it |that )?later)\b', re.IGNORECASE
+)
+AUTHORIZATION_GATES = ('execution', 'subagents')
+AUTHORIZATION_OPTIONS = {
+    ('execution', 'subagents'): ('执行，开启独立复审', '执行，不开启独立复审', '不执行，继续讨论'),
+    ('execution',): ('授权执行', '暂不执行'),
+    ('subagents',): ('开启独立复审', '不开启独立复审'),
+}
 GUIDANCE = {
     'present_incomplete_plan': (
         '必须先读取或复用本 skill 的 references/planning.md、references/goals.md 及 references/templates.md 的目标草案章节，'
@@ -725,6 +742,15 @@ def validate_execution_entry(s):
             elif ('restriction' in policy and
                   (not isinstance(policy['restriction'], str) or not policy['restriction'].strip())):
                 errors.append('execution_scope.subagent_policy.restriction must be nonempty text')
+        required_review = scope.get('independent_review_required_source')
+        if 'independent_review_required_source' in scope and (
+                not isinstance(required_review, str) or not required_review.strip()):
+            errors.append('required independent review needs an applicable rule source')
+        if required_review and s.get('status') == 'complete':
+            review = s.get('independent_review_evidence')
+            if (not isinstance(review, dict) or set(review) != {'reviewer', 'source'}
+                    or any(not isinstance(value, str) or not value.strip() for value in review.values())):
+                errors.append('completion requires evidence from an independent reviewer')
 
     if s.get('execution_begun') is True:
         receipt = s.get('execution_receipt')
@@ -749,7 +775,7 @@ def execution_authorization_payload(s):
     goals = s.get('goals') if isinstance(s.get('goals'), dict) else {}
     scope = s.get('execution_scope') if isinstance(s.get('execution_scope'), dict) else {}
     steps = plan.get('steps') if isinstance(plan.get('steps'), list) else []
-    return {
+    payload = {
         'task_id': s.get('task_id'),
         'analysis_evidence': s.get('analysis_evidence'),
         'discussion_closure_source': s.get('discussion_closure_source'),
@@ -780,6 +806,9 @@ def execution_authorization_payload(s):
         },
         'execution_scope': scope,
     }
+    if 'authorization_evidence' in s:
+        payload['authorization_evidence'] = s['authorization_evidence']
+    return payload
 
 
 def execution_receipt(s):
@@ -887,9 +916,15 @@ def validate(s):
                 errors.append('nonblocking pending decision requires reason')
     if 'task_intake' in s:
         entry = s['task_intake']
-        if (not isinstance(entry, dict) or set(entry) != {'goal', 'confirmation_source'}
+        if (not isinstance(entry, dict)
+                or set(entry) not in ({'goal', 'confirmation_source'},
+                                      {'goal', 'confirmation_question', 'confirmation_source'})
                 or any(not isinstance(value, str) or not value.strip() for value in entry.values())):
             errors.append('task_intake requires the confirmed goal and its confirmation source')
+        elif 'confirmation_question' in entry and not intake_confirmed(
+                entry['goal'], entry['confirmation_question'], entry['confirmation_source'],
+                require_generated_question=False):
+            errors.append('task_intake evidence does not confirm the presented goal')
         if any(isinstance(ident, str) and (not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]*', ident)
                 or ident in ('goal', 'review', 'close', 'intake_analysis') or ident.startswith('group_'))
                 for ident in ids):
@@ -1097,6 +1132,15 @@ def validate(s):
             errors.append('wait_reason required')
     if s.get('status') == 'wait_user' and (not isinstance(s.get('wait_evidence'), str) or not s['wait_evidence'].strip()):
         errors.append('wait_user requires reference to already presented question')
+    if 'wait_decision_id' in s:
+        waiting = next((item for item in items if isinstance(item, dict) and
+                        item.get('id') == s['wait_decision_id']), None)
+        if phase != 'discussion' or s.get('status') != 'wait_user' or not waiting:
+            errors.append('wait_decision_id requires a current discussion wait and a recorded decision')
+        elif waiting.get('status') != 'pending':
+            errors.append('discussion wait is obsolete: update the next action from the resolved decision')
+        elif not isinstance(waiting.get('question'), str) or not waiting['question'].strip():
+            errors.append('waiting decision must retain its actual question')
     if phase == 'discussion' and discussion_transition_waiting(s) and discussion_transition_confirmed(s):
         errors.append('confirmed discussion closure cannot be presented as waiting for its answer')
     waiver = s.get('discussion_question_waiver_source')
@@ -1553,6 +1597,22 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
     if previous.get('status') == 'paused' and current.get('status') != 'paused':
         if not verified_resume and not has_new_source(current.get('resume_source'), previous.get('resume_source')):
             errors.append('resuming paused task requires source')
+    if (previous.get('phase') == current.get('phase') == 'discussion'
+            and previous.get('status') == current.get('status') == 'wait_user'
+            and previous.get('wait_evidence') == current.get('wait_evidence')):
+        wait_ref = previous.get('wait_evidence') or ''
+        old_wait_id = previous.get('wait_decision_id')
+        if not old_wait_id and isinstance(wait_ref, str):
+            matches = [row['id'] for row in previous.get('decisions', []) if isinstance(row, dict)
+                       and row.get('status') == 'pending' and isinstance(row.get('id'), str)
+                       and isinstance(row.get('question'), str) and row['question'].strip()
+                       and row['question'] in wait_ref]
+            if len(matches) == 1:
+                old_wait_id = matches[0]
+        if old_wait_id and any(isinstance(row, dict) and row.get('id') == old_wait_id
+                               and row.get('status') != 'pending'
+                               for row in current.get('decisions', [])):
+            errors.append('discussion wait is obsolete: update the next action from the resolved decision')
     if (current.get('phase') == 'discussion' and current.get('status') == 'wait_tool'
             and previous.get('status') == 'wait_user'
             and not observed_discussion_operations(current.get('operations', []))
@@ -2130,7 +2190,15 @@ def route(s):
                                else 'request_plan_transition')}
     if s['phase'] == 'analysis':
         return {'action': 'continue_analysis', 'next_action': '必须完成分析后再进入讨论'}
-    return {'action': 'continue_current_phase', 'next_action': s['next_action']}
+    result = {'action': 'continue_current_phase', 'next_action': s['next_action']}
+    if (s['phase'] in ('planning', 'goals') and s['plan'].get('presented') is True
+            and (s.get('goals') or {}).get('presented') is True
+            and s['gates'].get('plan') and s['gates'].get('goals')
+            and not any(s.get(key) for key in ('scope_limited', 'local_only', 'read_only'))):
+        missing = tuple(key for key in AUTHORIZATION_GATES if not s['gates'].get(key))
+        result['authorization_missing'] = list(missing)
+        result['authorization_options'] = list(AUTHORIZATION_OPTIONS.get(missing, ()))
+    return result
 
 
 def begin_execution(s, previous=None):
@@ -2141,6 +2209,12 @@ def begin_execution(s, previous=None):
     scope = s.get('execution_scope')
     if isinstance(scope, dict) and 'subagent_policy' not in scope:
         errors.append('begin requires execution_scope.subagent_policy')
+    required_review = (s.get('independent_review_required_source') or
+                       (previous.get('independent_review_required_source')
+                        if isinstance(previous, dict) else None))
+    if required_review and (not isinstance(scope, dict) or
+                            scope.get('independent_review_required_source') != required_review):
+        errors.append('begin must carry the applicable independent review requirement into execution_scope')
     if previous is None:
         errors.append('previous state required for execution begin')
     if previous is not None:
@@ -2167,6 +2241,8 @@ def begin_execution(s, previous=None):
             errors.extend(validate_execution_confirmation(previous, s, renewing=True))
     elif isinstance(previous, dict):
         errors.extend(validate_execution_confirmation(previous, s, renewing=False))
+    if isinstance(s.get('gates'), dict):
+        errors.extend(validate_authorization_evidence(s))
     plan = s.get('plan')
     steps = plan.get('steps', []) if isinstance(plan, dict) else []
     if not isinstance(steps, list):
@@ -2245,6 +2321,66 @@ def validate_execution_confirmation(previous, current, *, renewing):
     return errors
 
 
+def validate_authorization_evidence(state):
+    gates = state['gates']
+    evidence = state.get('authorization_evidence')
+    intake = state.get('task_intake')
+    if evidence is None and not (isinstance(intake, dict) and 'confirmation_question' in intake):
+        if (gates.get('execution') == gates.get('subagents') and
+                re.fullmatch(r'(?:用户[：:]\s*)?(?:开始|开始执行|执行)[。！!]?',
+                             str(gates.get('subagents', '')).strip())):
+            return ['a bare start only authorizes execution']
+        return []
+    if not isinstance(evidence, dict) or set(evidence) != set(AUTHORIZATION_GATES):
+        return ['begin requires authorization_evidence for execution and independent review']
+    scope = state.get('execution_scope')
+    policy = scope.get('subagent_policy') if isinstance(scope, dict) else {}
+    review = policy.get('review') if isinstance(policy, dict) else None
+    errors = []
+    for gate in AUTHORIZATION_GATES:
+        entry = evidence[gate]
+        if (not isinstance(entry, dict)
+                or set(entry) not in ({'source', 'answer'}, {'source', 'answer', 'prompt'})
+                or any(not isinstance(value, str) or not value.strip() for value in entry.values())
+                or entry['source'] != gates.get(gate)):
+            errors.append(gate + ' requires the actual user answer bound to its gate source')
+            continue
+        answer = entry['answer'].strip()
+        if 'prompt' in entry:
+            number = re.fullmatch(r'(?:选择\s*)?([1-3])[。.]?', answer)
+            index = int(number.group(1)) - 1 if number else -1
+            titles = authorization_menu(entry['prompt'])
+            selected = titles[index] if 0 <= index < len(titles) else ''
+            execution_ok = selected in (*AUTHORIZATION_OPTIONS[('execution', 'subagents')][:2], '授权执行')
+            review_ok = selected in (('执行，开启独立复审', '开启独立复审') if review == 'enabled'
+                                     else ('执行，不开启独立复审', '不开启独立复审'))
+        else:
+            execution_ok = (bool(re.search(r'(?:^|[，,。；;\n])\s*(?:我)?(?:开始(?:执行|实施)?|(?:同意|授权|可以)执行)'
+                                           r'(?=$|[，,。；;！!\s]|并)', answer))
+                            and not re.search(r'暂不(?:开始|执行)|不要(?:开始|执行)', answer))
+            no_review = bool(re.search(r'(?:不(?:开启|开|启用|用|要|安排)|关闭|取消)\s*'
+                                       r'(?:子代理|独立复[审核])', answer))
+            yes_review = bool(re.search(r'(?:开启|启用|使用|用|安排|授权)\s*'
+                                        r'(?:子代理|独立复[审核])', answer))
+            delegated = bool(re.search(r'(?:子代理|独立复[审核]).{0,12}(?:你决定|你来定)|'
+                                       r'(?:你决定|你来定).{0,12}(?:子代理|独立复[审核])', answer))
+            review_ok = delegated or (not no_review and yes_review if review == 'enabled' else no_review)
+        if not (execution_ok if gate == 'execution' else review_ok):
+            errors.append(gate + ' answer does not authorize the recorded action')
+    return errors
+
+
+def authorization_menu(reply):
+    for options in AUTHORIZATION_OPTIONS.values():
+        numbered = re.findall(r'(?m)^[ \t]*([1-3])[.、][ \t]*(.*)$', reply)
+        if (len(numbered) == len(options)
+                and all(number == str(index) and re.match(re.escape(label) + r'(?:$|[（(。:：\s])',
+                                                         text.replace('**', '').strip())
+                        for index, ((number, text), label) in enumerate(zip(numbered, options), 1))):
+            return options
+    return ()
+
+
 def discussion_final_line(reply):
     lines = [line.strip() for line in reply.splitlines() if line.strip()]
     return lines[-1] if lines else ''
@@ -2259,6 +2395,19 @@ def validate_plan_final(state, reply, payload, routed):
     action = routed['action']
     supplement = routed.get('plan_supplement') is True
     if action != 'present_plan' and not supplement and not explicit:
+        options = routed.get('authorization_options', [])
+        if not options:
+            return []
+        if authorization_menu(reply) != tuple(options):
+            return ['show the authorization options for the actual missing gates']
+        scope = state.get('execution_scope') or {}
+        required = (state.get('independent_review_required_source') or
+                    scope.get('independent_review_required_source'))
+        if 'subagents' in routed['authorization_missing'] and required:
+            if '缺少独立审查证据时，只交付阶段结果' not in reply:
+                return ['explain the completion limit when independent review is required']
+        elif re.search(r'独立复[审核].{0,8}(?:待完成|以后补|先保留)', reply):
+            return ['do not defer optional independent review after it is disabled']
         return []
     revision = (action == 'continue_current_phase' and state['plan']['presented'] is True and
                 not missing_goal_presentation(state))
@@ -3055,11 +3204,30 @@ def apply_state_changes(previous, changes):
     return state
 
 
+def goal_confirmation_question(goal):
+    return f'我理解你的目标是「{goal}」，对吗？'
+
+
+def intake_confirmed(goal, question, answer, *, require_generated_question=True):
+    # Require the scope the user actually saw. The caller verifies the two speakers and turns.
+    presented = re.sub(r'\s+', ' ', question).strip()
+    goal = re.sub(r'\s+', ' ', goal).strip()
+    actual_question = (presented.endswith(goal_confirmation_question(goal)) if require_generated_question
+                       else goal in presented and presented.endswith(('？', '?')))
+    short_answer = answer.strip().rstrip('。.!！').strip()
+    assented = short_answer in {'好', '好的', '行', '可以', '同意', '确认'} or INTAKE_ASSENT.search(answer)
+    deferred = any(INTAKE_CONFIRMATION_DEFERRED.search(clause)
+                   and not re.match(r'^\s*(?:(?:但|不过|另外|至于)\s*)?(?:实施|正式)?(?:方案|计划|验收细节)',
+                                    clause)
+                   for clause in re.split(r'[，,。；;！!\n]', answer))
+    return actual_question and bool(assented) and not deferred
+
+
 def intake(payload):
     """Route a new request before a workflow checkpoint exists."""
     if not isinstance(payload, dict) or payload.keys() - {'goal', 'confirmation_source', 'task_id', 'decisions', 'decision_groups'}:
         raise ValueError('intake accepts goal, confirmation_source and initial task record fields')
-    for field in payload.keys() & {'goal', 'confirmation_source', 'task_id'}:
+    for field in payload.keys() & {'goal', 'task_id'}:
         value = payload[field]
         if not isinstance(value, str) or not value.strip():
             raise ValueError('intake requires nonempty text for ' + field)
@@ -3069,11 +3237,22 @@ def intake(payload):
         if 'confirmation_source' in payload:
             raise ValueError('intake confirmation requires the goal it confirms')
         return {'action': 'ask_goal', 'question': '你想完成什么，做到什么程度算成功？'}
+    waiting = {'action': 'confirm_understanding', 'question': goal_confirmation_question(payload['goal']),
+               'instruction': '仍处于目标确认。用一两句话确认用户想做什么、希望得到什么结果，细节留到后续。'
+                              '只交付已授权的只读查证结果和当前目标确认问题，'
+                              '等待用户答复，禁止使用讨论阶段标题或生成任务树。'}
     if 'confirmation_source' not in payload:
-        return {'action': 'confirm_understanding', 'question': f"我理解你的目标是「{payload['goal']}」，对吗？"}
+        return waiting
+    source = payload['confirmation_source']
+    if (not isinstance(source, dict) or set(source) != {'question', 'answer'}
+            or any(not isinstance(text, str) or not text.strip() for text in source.values())):
+        raise ValueError('intake confirmation_source requires the actual question and full user answer')
+    if not intake_confirmed(payload['goal'], source['question'], source['answer']):
+        return waiting
     state = {'task_id': payload.get('task_id', payload['goal']), 'goal': payload['goal'],
              'phase': 'analysis', 'status': 'continue',
-             'task_intake': {key: payload[key] for key in ('goal', 'confirmation_source')},
+             'task_intake': {'goal': payload['goal'], 'confirmation_question': source['question'],
+                             'confirmation_source': source['answer']},
              'next_action': '核对目标相关事实和待决事项', 'coverage_checked': False, 'plan_requested': False,
              'decisions': payload.get('decisions', []), 'decision_groups': payload.get('decision_groups', []),
              'plan': {'presented': False}, 'gates': dict.fromkeys(GATES)}

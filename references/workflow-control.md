@@ -73,13 +73,16 @@ python3 /absolute/path/task-driver/scripts/discussion_record.py finalize --proje
 
 ### 新任务开场 intake
 
-主控收到新任务时先调用 `python3 /absolute/path/task-driver/scripts/workflow_control.py intake --state -`，从标准输入传入开场信息。此时还没有阶段状态。按返回动作组织当前一问并等待：首次复述整体理解；已经有部分明确答复时，仅核对仍影响交付的关系，不重复全部目标。`goal` 填核对后的完整理解，保留本轮补充涉及的原限定及其承接结果，不能先省略限定再登记确认。`confirmation_source` 只能在完整答复与上一问核对后填写，不能只摘一个肯定词而忽略同条补充；无法明确承接时仍停在理解核对，不将自行改写的目标当成已确认目标。
+主控收到新任务时先调用 `python3 /absolute/path/task-driver/scripts/workflow_control.py intake --state -`，从标准输入传入开场信息。此时还没有阶段状态。`goal` 填用户可见的总体目标，用一两句话说明要做什么和期望结果，带上会改变整体方向的范围边界。具体需求留在原对话及确认后建立的任务树。已有部分明确答复时，沿用已明确的内容，只问会改变总体目标的变化。工具返回 `confirm_understanding` 时，可以交付获准的只读查证结果，再发出目标确认问题并等待，正文不使用讨论阶段标题。
+
+`confirmation_source.question` 原样引用实际发送的目标确认正文，末尾逐字使用本次 `intake` 返回的 `question`，不含其后的来源附录。可以在该问前交付已授权的查证结果。`confirmation_source.answer` 填实际回答该问题的用户消息全文。先按主控核对消息顺序、对象和确认范围，再传入两条原话。只同意查证、只补充或暂缓确认目标时继续等待。用户明确认可目标并表示计划稍后再确认时，只承接目标认可。恢复旧任务时按原问答核实已有确认，禁止为符合新句式重开有效确认。
 
 | 实际已知的信息 | 输入示例 | 主控下一动作 |
 | --- | --- | --- |
 | 尚未说明目标 | `{}` | 按 `ask_goal` 询问用户希望达成的结果 |
 | 已说明目标，尚待确认理解 | `{"goal":"每周导出一份可打印的报告"}` | 按 `confirm_understanding` 复述首次理解，请用户确认。确认后的补充与修订按主控入口仅核对受影响部分 |
-| 用户已确认这份理解 | `{"goal":"每周导出一份可打印的报告","confirmation_source":"用户第 3 条消息确认上述目标"}` | `initialize_record` 返回 `state` 和 `task_tree`。同一轮先保存或接续唯一任务树并核对读回，再分析及提问。 |
+| 补充或要求先查，目标仍待确认 | `{"goal":"每周导出一份可打印的报告"}` | 继续 `confirm_understanding`，只查获准的事实和核对本轮范围。无 `state` 或 `task_tree`。 |
+| 用户已确认这份理解 | `{"goal":"每周导出一份可打印的报告","confirmation_source":{"question":"我理解你的目标是「每周导出一份可打印的报告」，对吗？","answer":"对。"}}` | `initialize_record` 返回 `state` 和 `task_tree`。同一轮先保存或接续唯一任务树并核对读回，再分析及提问。 |
 
 获准写入且首次建档时，用相同确认输入运行 `python3 /absolute/path/task-driver/scripts/discussion_record.py initialize --project /project --summary .task-driver/任务-时间戳-计划摘要.md --request -`。脚本创建唯一 Markdown 摘要，返回 `summary_readback` 和 `record_sha256`；同路径已有文件时读取并恢复，禁止覆盖或再建副本。只读时保存 `intake` 返回的 `state`、`task_tree` 和恢复点于同一对话状态，手工 `final` 必须带上一次实际检查的 `previous`。既有任务按原快照恢复，有目标确认和原树时无需重新确认或建档。
 
@@ -167,6 +170,10 @@ python3 /absolute/path/task-driver/scripts/workflow_control.py next \
 计划步骤新增、删除、重排或动作变化时，必须记录 `plan_revision_source`。开始执行后改变执行范围或目标跟踪方式时，还必须记录 `execution_reset_source` 并将 `execution_begun` 恢复为 `false`，随后重新运行 `begin`。
 
 ### 首次执行的确认顺序
+
+计划与验收目标已实际展示且内容确认齐备时，`next` 在原路由上另返回 `authorization_missing` 和 `authorization_options`。两项都缺时展示三项，只缺开工时用「授权执行／暂不执行」，只缺复核时用「开启独立复审／不开启独立复审」，已有两项时不重问。按返回顺序用编号和原样标题写选项正文，再传 `final`；计划修订、用户只看方案、暂停和真实待决按原路由。提出执行选择前先核对适用的独审规则；强制独审用 `independent_review_required_source` 记录出处，说明「缺少独立审查证据时，只交付阶段结果」，进入执行时把出处带到 `execution_scope`。提交完整任务完成须有 `independent_review_evidence:{reviewer,source}`，主控核对审查者确实独立、证据对应当前版本。
+
+新开场协议创建的任务在 `begin` 输入内持有 `authorization_evidence`，以 `execution` 和 `subagents` 为键。每项填 `{"source":"与对应 gates 字段相同的实际用户消息定位","answer":"用户回复全文"}`。用户答数字时同时提供 `prompt`，原样引用实际发出的编号菜单；两项可以引用同一条明确包含两项的答复。「开始」只给开工授权，计划确认、选择器推荐和关闭选择器都不提供授权。只补复核时不得改写已有开工来源。
 
 首次 `begin` 的 `previous` 必须使用用户同意执行前的实际展示状态（`planning` 或 `goals`），其中计划和目标必须已实际送达。必须通过现有对话状态保留或从可见消息恢复该快照，直至获得执行回执。当前状态的计划步骤、目标范围和展示来源必须对应同一版本。`gates.execution` 必须引用展示后用户明确同意启动的实际消息。禁止把开场请求、讨论收口答复或助手展示消息登记为执行确认，禁止用同一个当前状态填写 `previous` 和 `state`。无法核实历史时，必须按当前阶段补齐实际展示或执行确认。本轮仍限定只看方案或只读时，禁止签发执行回执。
 
@@ -285,6 +292,8 @@ python3 scripts/workflow_control.py record-check --project "$project" --summary 
 检查项必须与交接类型对应。`decision` 必须填写 `target_is_current`、`source_meaning_preserved`（逐条核对完整正文的现状与已定规则）、`not_already_decided`、`not_delegated`、`answerable_now`、`single_question`、`no_trailing_content`，计划请求仍有缺口时必须另填 `incomplete_plan_delivered`。`plan_transition` 必须填写 `transition_intent`、`no_blocking_pending_decisions`、`single_question`、`no_trailing_content`。`waived` 必须填写 `waiver_source_is_explicit`、`no_user_question`、`no_trailing_content`。`tool_wait` 必须填写 `tool_wait_is_current`、`no_blocking_pending_decisions`、`no_user_question`，来源必须引用实际工具观察，禁止引用用户暂停。脚本只核对字段、状态和交接动作。问题是否扣题、是否重复、是否可回答，以及复核来源是否真实，必须由主控核对。
 
 局部结果必须在同轮交付并接回相关议题。等待用户时实际提出下一项必要问题，或在核对通过后提出讨论收口问题。
+
+讨论中等待具体决定时，在实际问题已发出后用 `wait_decision_id` 指向原树节点。它已经有答案或被实际来源解决时，清除旧等待并重算下一步。明确暂停继续保留暂停；问题未解决则保留原节点。补充要求或交付文档后，必须把最新回答与局部结果合入原任务，以实际上一状态重跑 `next`，并用 `final` 或生成入口检查同一条续接回复。
 
 插入请求必须用 `interruptions` 数组记录，原阶段和状态必须保留在原字段。必须先以原状态调用 `next`。临时事项必须填写 `id`、`request`、用户消息 `source`、`status:continue` 和 `next_action`。必须等待脚本返回，将 `resume_point` 原样放回该项并保存后，再调用临时事项的工具，禁止并行。恢复点只包含原环节、状态、下一动作及等待依据，禁止复制完整计划和目标。禁止仅因插问把原待答问题记为已答。嵌套插入必须按顺序追加，禁止覆盖未完成事项。
 

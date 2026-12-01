@@ -91,11 +91,16 @@ flowchart TD
             ('B4b', '保存期限', '保留几天？'),
             ('B5a', '文件名称', '文件叫什么？'),
         ]
-        initial = dict(goal='整理报告导出方案', confirmation_source='用户确认导出方案目标',
+        initial = dict(goal='整理报告导出方案', confirmation_source={
+                           'question': '我理解你的目标是「整理报告导出方案」，对吗？', 'answer': '对。'},
                        decision_groups=[dict(id='B4', source='沿用 PDF？ 保留几天？', items=['B4a', 'B4b']),
                                         dict(id='B5', source='文件叫什么？', items=['B5a'])],
                        decisions=[dict(id=ident, subject=subject, status='pending', question=question,
                                        group_quote=question) for ident, subject, question in questions])
+        with self.assertRaisesRegex(ValueError, 'initialize requires the confirmed goal'):
+            record.initialize(summary, {**initial, 'confirmation_source': {
+                **initial['confirmation_source'], 'answer': '先查完，我再跟你确认。'}})
+        self.assertFalse(summary.exists())
         with self.assertRaisesRegex(ValueError, 'complete source'):
             record.initialize(summary, {**initial, 'decision_groups': [
                 {**initial['decision_groups'][0], 'items': ['B4a']}]})
@@ -127,6 +132,20 @@ flowchart TD
         basis.pop('source_ref')
         basis['source'] = '用户原问题：保留几天？'
         self.assertTrue(record.finalize(self.root, summary, review)['ok'])
+
+    def test_discussion_record_clears_resolved_wait_without_resuming_a_pause(self):
+        previous = dict(task_intake={'goal': '导出报告', 'confirmation_source': '已确认'},
+                        phase='discussion', status='wait_user', wait_decision_id='D1',
+                        wait_reason='等导出格式', wait_evidence='用什么格式？',
+                        decisions=[dict(id='D1', subject='导出格式', status='pending', question='用什么格式？')])
+        patch = dict(decisions=[dict(id='D1', status='decided', value='PDF', source='用户答 PDF')])
+        current = record.merge_patch(previous, patch)
+        self.assertEqual('continue', current['status'])
+        self.assertNotIn('wait_decision_id', current)
+        self.assertNotIn('wait_evidence', current)
+        self.assertEqual('PDF', current['decisions'][0]['value'])
+        paused = record.merge_patch(previous, {**patch, 'status': 'paused', 'wait_reason': '用户要求暂停'})
+        self.assertEqual('paused', paused['status'])
 
     def test_source_bytes_change_is_rejected(self):
         preview = self.prepare()
