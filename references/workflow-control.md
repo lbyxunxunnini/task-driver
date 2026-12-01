@@ -6,7 +6,7 @@
 
 `workflow_control.py` 为主控提供只读结构检查，流程动作由主控决定。主控每完成一个阶段结果，以及准备提问、展示计划或目标、启动子代理或开始执行前，必须调用 `next` 并执行返回动作。讨论最终回复和正式计划正文必须调用 `final`，[受阻状态报告](#受阻状态报告)直接发送。符合下节生成模式时，用封装同一检查的 `prepare` / `finalize` 替代本轮手工调用。准备业务执行时还必须调用 `begin`，并取得 `ok:true` 与 `execution_receipt` 后再启动第一项。
 
-脚本读取标准输入或指定 JSON；讨论阶段的 `final` 还读取指定任务摘要。`next --state -` 从标准输入读取状态。`begin` 只返回一次性结构回执。讨论阶段的 `final` 从 `{"state":{...},"draft_reply":"最终回复草稿","discussion_handoff":{...},"discussion_record":{...}}` 读取状态、正文和唯一交接对象。`check` 只检查结构。手工 `final` 通过时返回完整的 `draft_reply`，主控必须按 JSON 字符串的实际内容逐字发送。失败时返回错误及适用诊断，修正后重新检查。工具返回供发送的正文，实际送达仍由宿主负责。
+脚本读取标准输入或指定 JSON；讨论阶段的 `final` 还读取指定任务摘要。`next --state -` 从标准输入读取状态。`begin` 只返回一次性结构回执。讨论阶段的手工 `final` 从 `{"previous":{...},"state":{...},"draft_reply":"最终回复草稿","discussion_handoff":{...},"discussion_record":{...}}` 读取前后状态、正文和唯一交接对象。新旧任务均须提交完整的上一份实际检查状态。上下文遗失时，先从原任务摘要或实际历史检查记录恢复，再继续讨论。禁止用本轮状态副本或只含任务 ID 的对象代替。`check` 只检查结构。手工 `final` 通过时返回完整的 `draft_reply`，主控必须按 JSON 字符串的实际内容逐字发送。失败时返回错误及适用诊断，修正后重新检查。工具返回供发送的正文，实际送达仍由宿主负责。
 
 ### 单一记录生成
 
@@ -73,7 +73,7 @@ python3 /absolute/path/task-driver/scripts/discussion_record.py finalize --proje
 
 ### 新任务开场 intake
 
-主控收到新任务时先调用 `python3 /absolute/path/task-driver/scripts/workflow_control.py intake --state -`，从标准输入传入开场信息。此时还没有阶段状态。`goal` 填用户可见的总体目标，用一两句话说明要做什么和期望结果，带上会改变整体方向的范围边界。具体需求留在原对话及确认后建立的任务树。已有部分明确答复时，沿用已明确的内容，只问会改变总体目标的变化。工具返回 `confirm_understanding` 时，可以交付获准的只读查证结果，再发出目标确认问题并等待，正文不使用讨论阶段标题。
+主控收到新任务时先调用 `python3 /absolute/path/task-driver/scripts/workflow_control.py intake --state -`，从标准输入传入开场信息。此时还没有阶段状态。`goal` 填用户可见的总体目标，用一两句话说明要做什么和期望结果，带上会改变整体方向的范围边界。提交前从用户视角核对 `goal` 的整体结果与范围边界。把若干具体操作合并成用户需要的能力，具体需求留在原对话及确认后建立的任务树。返回目标确认问句只表示进入确认动作。主控仍须核对 `goal` 是否概括了总体结果，以及是否保留用户已确认的交付边界。已有部分明确答复时，沿用已明确的内容，只问会改变总体目标的变化。工具返回 `confirm_understanding` 时，可以交付获准的只读查证结果，再发出目标确认问题并等待，正文不使用讨论阶段标题。
 
 `confirmation_source.question` 原样引用实际发送的目标确认正文，末尾逐字使用本次 `intake` 返回的 `question`，不含其后的来源附录。可以在该问前交付已授权的查证结果。`confirmation_source.answer` 填实际回答该问题的用户消息全文。先按主控核对消息顺序、对象和确认范围，再传入两条原话。只同意查证、只补充或暂缓确认目标时继续等待。用户明确认可目标并表示计划稍后再确认时，只承接目标认可。恢复旧任务时按原问答核实已有确认，禁止为符合新句式重开有效确认。
 
@@ -235,7 +235,7 @@ python3 /absolute/path/task-driver/scripts/workflow_control.py next \
 
 正常讨论必须以一个当前内容问题或转阶段问题收口。免问和等待必须使用下列对应交接类型。
 
-讨论阶段最终回复示例（`semantic_review` 只表示语义复核契约已填写，不证明复核者真的独立或判断正确）：
+以下展示讨论阶段最终回复的本轮字段。实际调用还必须提交 `previous`，取上一份完整的已检查状态。`semantic_review` 只表示语义复核契约已填写，不证明复核者真的独立或判断正确。
 
 ```json
 {"state":{"task_id":"当前任务","phase":"discussion","status":"continue","next_action":"询问当前必要事项","decisions":[{"id":"D1","subject":"当前取舍","status":"pending","question":"当前取舍上你希望采用方案 A，还是方案 B？"}],"plan":{"presented":false},"coverage_checked":true,"plan_requested":false,"gates":{"plan":null,"goals":null,"execution":null,"subagents":null}},"discussion_record":{"project":"/work/report","summary":".task-driver/周报-计划摘要.md","turn_id":"用户第 3 条","answer":"先导出 PDF。"},"draft_reply":"分析结果如下。\n\n当前取舍上你希望采用方案 A，还是方案 B？","discussion_handoff":{"kind":"decision","decision_id":"D1","semantic_review":{"reviewer":"main","status":"pass","target":"decision","decision_id":"D1","source":"主控按当前对话复核","question_basis":{"behavior_scope":"从歌曲入口恢复已有编辑记录","source":"原始需求第 2 节","observed_behavior":{"scope":"从歌曲入口恢复已有编辑记录","result":null,"implementation":{"unavailable_reason":"这是新入口设计，当前尚无该入口的实现"}},"decision_trigger":{"kind":"unresolved_requirement","source":"需求第 2 节明确将恢复入口列为待定"},"requirement_source":"用户要求中断后恢复编辑进度","remaining_choice":"尚未规定从哪个入口恢复，选择将改变恢复到的进度"},"checks":{"target_is_current":true,"source_meaning_preserved":true,"not_already_decided":true,"not_delegated":true,"answerable_now":true,"single_question":true,"no_trailing_content":true}}}}

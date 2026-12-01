@@ -761,7 +761,7 @@ class ControlTests(unittest.TestCase):
         s['gates']['subagents'] = '用户答复 B'
         self.assertEqual([], controller.validate_authorization_evidence(s))
 
-    def test_new_readonly_discussion_final_needs_the_previous_checked_state(self):
+    def test_readonly_discussion_final_needs_the_previous_checked_state_for_new_and_legacy_tasks(self):
         goal = '商定导出保留期限'
         previous = controller.intake({'goal': goal, 'confirmation_source': {
             'question': f'我理解你的目标是「{goal}」，对吗？', 'answer': '对。'}})['state']
@@ -776,9 +776,17 @@ class ControlTests(unittest.TestCase):
                                      input=json.dumps(payload), capture_output=True, text=True)
             return json.loads(process.stdout)
 
-        self.assertIn('discussion handoff requires the previously checked task state', run_final()['errors'])
-        payload['previous'] = previous
-        self.assertTrue(run_final()['ok'])
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                payload.pop('previous', None)
+                if legacy:
+                    previous.pop('task_intake')
+                    current.pop('task_intake')
+                self.assertIn('discussion handoff requires the previously checked task state', run_final()['errors'])
+                payload['previous'] = {'task_id': current['task_id']}
+                self.assertIn('discussion handoff previous task state is invalid', run_final()['errors'])
+                payload['previous'] = previous
+                self.assertTrue(run_final()['ok'])
 
     def test_main_closure_cannot_hide_unregistered_proposal(self):
         final = handoff('plan_transition', reviewer='main')
@@ -852,7 +860,8 @@ class ControlTests(unittest.TestCase):
                              ([pdf.replace('打开文件检查页码', '断网后重试'), offline], False)]:
             with self.subTest(lines=lines):
                 reply = '\n'.join([*lines, '是否结束讨论并开始展示正式计划和验收目标？'])
-                payload = {'state': checkpoint, 'draft_reply': reply, 'discussion_handoff': final,
+                payload = {'previous': copy.deepcopy(checkpoint), 'state': checkpoint,
+                           'draft_reply': reply, 'discussion_handoff': final,
                            'discussion_record': READ_ONLY_RECORD}
                 process = subprocess.run([sys.executable, str(SCRIPT), 'final', '--state', '-'],
                                          input=json.dumps(payload), capture_output=True, text=True)
@@ -867,7 +876,7 @@ class ControlTests(unittest.TestCase):
                       controller.validate_transition(previous, confirmed))
 
     def assert_closure_cli(self, state, handoff, body, valid):
-        payload = {'state': state, 'discussion_handoff': handoff, 'draft_reply': body,
+        payload = {'previous': copy.deepcopy(state), 'state': state, 'discussion_handoff': handoff, 'draft_reply': body,
                    'discussion_record': READ_ONLY_RECORD}
         process = subprocess.run([sys.executable, str(SCRIPT), 'final', '--state', '-'],
                                  input=json.dumps(payload), capture_output=True, text=True)
@@ -918,6 +927,7 @@ class ControlTests(unittest.TestCase):
             check = ['record-check', '--project', str(project), '--summary', path.name,
                      '--turn-id', record['turn_id'], '--answer', record['answer']]
             payload['state']['task_overview_delivery'] = {'task_id': 'task-a', 'graph_turn': 2, 'table_turn': 2}
+            payload['previous'] = copy.deepcopy(payload['state'])
             run(final, False)
             payload['discussion_record'] = record
             run(final, False)
@@ -967,6 +977,7 @@ class ControlTests(unittest.TestCase):
                        'discussion_handoff': handoff('plan_transition', reviewer='main'),
                        'draft_reply': REPORT_SUMMARY + '\n' + CLOSURE_QUESTION,
                        'discussion_record': record}
+            payload['previous'] = copy.deepcopy(payload['state'])
 
             def run():
                 proc = subprocess.run([sys.executable, str(SCRIPT), 'final', '--state', '-'],
@@ -1731,6 +1742,7 @@ class ControlTests(unittest.TestCase):
             'question': '范围上你希望采用方案 A 还是方案 B？',
         }])
         valid = {
+            'previous': copy.deepcopy(s),
             'state': s,
             'discussion_record': READ_ONLY_RECORD,
             'draft_reply': '分析结果如下。\n\n范围上你希望采用方案 A 还是方案 B？',
@@ -1749,6 +1761,7 @@ class ControlTests(unittest.TestCase):
         self.assertIn('discussion semantic review check failed: source_meaning_preserved',
                       json.loads(p.stdout)['errors'])
         invalid = {
+            'previous': copy.deepcopy(s),
             'state': s,
             'discussion_record': READ_ONLY_RECORD,
             'draft_reply': '分析结果如下。',
@@ -3336,7 +3349,7 @@ class ControlTests(unittest.TestCase):
         final = handoff('plan_transition', reviewer='main')
         final['choice_basis'] = [{'decision_id': 'format', 'choice': 'PDF'}]
         final['approach_basis'] = {'decision_id': 'format', 'source_quote': '用户选择 PDF'}
-        payload = {'state': checkpoint, 'discussion_handoff': final,
+        payload = {'previous': original, 'state': checkpoint, 'discussion_handoff': final,
                    'discussion_record': READ_ONLY_RECORD,
                    'draft_reply': 'PDF：导出报告，核验时打开文件检查页码。\n' + CLOSURE_QUESTION}
         process = subprocess.run([sys.executable, str(SCRIPT), 'final', '--state', '-'],
@@ -4535,7 +4548,8 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
     def test_tool_wait_final_reports_wait_without_question_then_resumes(self):
         waiting = self.waiting(operations=[dict(id='op1', reference='原查询作业', status='running',
                                               side_effect=False, blocks_next=True)])
-        payload = {'state': waiting, 'discussion_record': READ_ONLY_RECORD, 'draft_reply': '查询仍在运行，当前没有需要你决定的事项；保留原作业等待结果。',
+        payload = {'previous': copy.deepcopy(waiting), 'state': waiting,
+                   'discussion_record': READ_ONLY_RECORD, 'draft_reply': '查询仍在运行，当前没有需要你决定的事项；保留原作业等待结果。',
                    'discussion_handoff': handoff('tool_wait')}
         result = subprocess.run(
             [sys.executable, str(SCRIPT), 'final', '--state', '-'],
@@ -4579,9 +4593,10 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
         ]
         for changes in cases:
             with self.subTest(changes=changes):
-                s = self.waiting()
-                s.update(changes)
-                payload = {'state': s, 'discussion_record': READ_ONLY_RECORD, 'draft_reply': '等待工具结果。',
+                previous = self.waiting()
+                s = dict(previous, **changes)
+                payload = {'previous': previous, 'state': s,
+                           'discussion_record': READ_ONLY_RECORD, 'draft_reply': '等待工具结果。',
                            'discussion_handoff': handoff('tool_wait')}
                 result = subprocess.run(
                     [sys.executable, str(SCRIPT), 'final', '--state', '-'],

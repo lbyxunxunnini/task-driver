@@ -69,6 +69,7 @@ GUIDANCE = {
         '按实际动作在项目资料内定位所有直接匹配的条款，读到结果判据，并沿同一入口查实际实现。已有明确结果的子项保留为正文前提。'
         '把已确定的规格与实现进度分开。现行条款已规定某阶段的结果或参数时，沿用该规定；旧清单说待定、对应阶段还没实现，均不是再问该结果的依据。'
         '同一处理路径未按状态分支时，沿用该路径给出的结果；上游尚未产生某状态、另一个结果没实现或概览没写，均不能把现有行为改为待定。'
+        '同一现行条款给出本期做法并另列待定增强时，沿用本期做法，增强保留为不阻塞的待定项。'
         '先核对当前组其余子项，只用该组一条有效要求或明确待定条款里的剩余取舍重写问题，再按实际状态重新调用 next。'
         '只有用户或适用规则明确将该选择交给他人，才能以委托结束该子项。技术人员待确认可行性不能替代产品取舍；当前组仍有此类取舍时继续问本组。'
         '转到下一组前，用上一次 next 实际检查的状态作 previous。保留原组待决项编号和剩余取舍；有取消或拆分时，用实际依据说明原项的去向。'
@@ -2998,8 +2999,8 @@ STATE_REPAIR_HINTS = {
         '相邻入口、其他实现或先前建议不能支持当前结论。先改正文和不适用的引用，再确认此项。'),
     'question_basis current implementation does not establish a new choice; carry the observed result forward and ask the next unresolved item unless a source conflicts on the same behavior or explicitly requests changing it': (
         'discussion_handoff.semantic_review.question_basis',
-        '保留已观察到的行为。先核对旧编号下其余入口与验收参数，从明确待定的直接条款重写当前问句。'
-        '不能仅改实现种类。不要把同组剩余取舍写成由别人确认，除非能引用该取舍的委托原文。'),
+        '保留已观察到的行为。没有新的同入口直接证据，禁止把拟新增功能改成观察范围或改报实现不可用后重问同一个取舍。'
+        '有可验收的本期做法时，额外增强保留为非阻塞。再核对同组真正未决项，无待决则走收口。'),
     'question_basis incomplete implementation requires a direct quote of the same-entry requirement not met': (
         'discussion_handoff.semantic_review.question_basis.observed_behavior.gap_requirement',
         '先指出按现有路径运行会违反哪条针对同一入口和状态的验收。引用该条要求的原文和定位，或用户明确要求的原话。'
@@ -3239,6 +3240,8 @@ def intake(payload):
         return {'action': 'ask_goal', 'question': '你想完成什么，做到什么程度算成功？'}
     waiting = {'action': 'confirm_understanding', 'question': goal_confirmation_question(payload['goal']),
                'instruction': '仍处于目标确认。用一两句话确认用户想做什么、希望得到什么结果，细节留到后续。'
+                              '发送前对照用户原话和已经认可的目标，保留会改变交付的范围、环境、保存位置及权限限制。'
+                              '遗漏这类边界时先修正总体目标，再取得对应的新确认问句。'
                               '只交付已授权的只读查证结果和当前目标确认问题，'
                               '等待用户答复，禁止使用讨论阶段标题或生成任务树。'}
     if 'confirmation_source' not in payload:
@@ -3496,9 +3499,11 @@ def main():
             goal_scope_requires_previous(state)
         )
         errors = validate(state)
-        if (args.mode == 'final' and isinstance(state, dict) and 'task_intake' in state
-                and state.get('phase') == 'discussion' and previous is None):
-            errors.append('discussion handoff requires the previously checked task state')
+        if args.mode == 'final' and state.get('phase') == 'discussion':
+            if previous is None:
+                errors.append('discussion handoff requires the previously checked task state')
+            elif validate(previous):
+                errors.append('discussion handoff previous task state is invalid')
         if previous_required:
             errors.append('previous state required for goal scope validation')
         transition_errors = []
