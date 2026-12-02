@@ -1,5 +1,5 @@
 {
   "name": "task-driver",
   "description": "面向需要澄清、确认方案或验收的复杂任务，仅由用户显式调用。以 tdr-、task-driver 或 /task-driver 开头可启动完整多轮流程。简单问答、常规汇总和低风险小改动请用常规对话；轻量任务的一轮交付不在适用范围内。",
-  "version": "v1.4.3"
+  "version": "v1.4.6"
 }

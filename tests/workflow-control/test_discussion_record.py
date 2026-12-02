@@ -56,7 +56,16 @@ flowchart TD
     def review(self, preview):
         return dict(record_sha256=preview['record_sha256'], draft_sha256=preview['draft_sha256'],
                     semantic_review=dict(reviewer='main', status='pass', target='plan_transition',
-                                         source='已核对当前用户原话及完整草稿', checks={
+                                         source='已核对当前用户原话及完整草稿',
+                                         question_basis=dict(behavior_scope='打开本地周报后按读者核对交付方式',
+                                                             source_ref=self.ref,
+                                                             observed_behavior=dict(scope='打开本地周报后按读者核对交付方式',
+                                                                                    result=None,
+                                                                                    implementation=dict(unavailable_reason='仅为文档方案')),
+                                                             decision_trigger=dict(kind='unresolved_requirement',
+                                                                                   source='当轮用户未决定读者范围'),
+                                                             requirement_source='用户原始周报交付要求',
+                                                             remaining_choice='读者范围会影响交付内容'), checks={
                                              key: True for key in (
                                                  record.workflow.TRANSITION_REVIEW_CHECKS
                                                  + record.workflow.GENERATED_RECORD_REVIEW_CHECKS)}))
@@ -74,6 +83,69 @@ flowchart TD
         self.assertIn('来源与已决定事项：只处理本地文件，不上传也不发送。', text)
         self.assertEqual(data['state']['decisions'][0]['subject'], '周报交付格式')
         self.assertIn('PDF', result['draft_reply'])
+
+    def test_confirmed_intake_creates_one_tree_and_continues_from_first_unresolved_group(self):
+        summary = self.root / '.task-driver' / 'new.md'
+        questions = [
+            ('B4a', '导出格式', '沿用 PDF？'),
+            ('B4b', '保存期限', '保留几天？'),
+            ('B5a', '文件名称', '文件叫什么？'),
+        ]
+        initial = dict(goal='整理报告导出方案', confirmation_source={
+                           'question': '我理解你的目标是「整理报告导出方案」，对吗？', 'answer': '对。'},
+                       decision_groups=[dict(id='B4', source='沿用 PDF？ 保留几天？', items=['B4a', 'B4b']),
+                                        dict(id='B5', source='文件叫什么？', items=['B5a'])],
+                       decisions=[dict(id=ident, subject=subject, status='pending', question=question,
+                                       group_quote=question) for ident, subject, question in questions])
+        with self.assertRaisesRegex(ValueError, 'initialize requires the confirmed goal'):
+            record.initialize(summary, {**initial, 'confirmation_source': {
+                **initial['confirmation_source'], 'answer': '先查完，我再跟你确认。'}})
+        self.assertFalse(summary.exists())
+        with self.assertRaisesRegex(ValueError, 'complete source'):
+            record.initialize(summary, {**initial, 'decision_groups': [
+                {**initial['decision_groups'][0], 'items': ['B4a']}]})
+        self.assertFalse(summary.exists())
+        result = record.initialize(summary, initial)
+        self.assertEqual('continue_analysis', result['action'])
+        self.assertIn('group_B4 --> B4b', result['summary_readback'])
+        self.assertEqual(1, result['summary_readback'].count('当前位置'))
+        with self.assertRaises(FileExistsError):
+            record.initialize(summary, initial)
+
+        request = dict(expected_summary_sha256=result['record_sha256'],
+                       turn=dict(id='用户第3条', answer='请核实格式，然后继续'),
+                       introduction='导出沿用 PDF。现在还需要确定保留期限。',
+                       patch=dict(phase='discussion', analysis_complete=True, analysis_evidence='已核对现有导出文档',
+                                  coverage_checked=True, next_action='准备讨论剩余选择', decisions=[
+                                      dict(id='B4a', status='decided', value='沿用 PDF', source='项目导出规范')]))
+        with self.assertRaisesRegex(ValueError, 'current priority.*B4b'):
+            record.prepare(self.root, summary, {**request, 'decision_id': 'B5a'})
+        self.assertEqual(result['record_sha256'], record.digest(summary.read_bytes()))
+        prepared = record.prepare(self.root, summary, request)
+        self.assertEqual('B4b', prepared['decision_id'])
+        self.assertTrue(prepared['draft_reply'].endswith('保留几天？'))
+        review = self.review(prepared)
+        semantic = review['semantic_review']
+        semantic.update(target='decision', decision_id='B4b', checks=dict.fromkeys(
+            record.workflow.DECISION_REVIEW_CHECKS + record.workflow.GENERATED_RECORD_REVIEW_CHECKS, True))
+        basis = semantic['question_basis']
+        basis.pop('source_ref')
+        basis['source'] = '用户原问题：保留几天？'
+        self.assertTrue(record.finalize(self.root, summary, review)['ok'])
+
+    def test_discussion_record_clears_resolved_wait_without_resuming_a_pause(self):
+        previous = dict(task_intake={'goal': '导出报告', 'confirmation_source': '已确认'},
+                        phase='discussion', status='wait_user', wait_decision_id='D1',
+                        wait_reason='等导出格式', wait_evidence='用什么格式？',
+                        decisions=[dict(id='D1', subject='导出格式', status='pending', question='用什么格式？')])
+        patch = dict(decisions=[dict(id='D1', status='decided', value='PDF', source='用户答 PDF')])
+        current = record.merge_patch(previous, patch)
+        self.assertEqual('continue', current['status'])
+        self.assertNotIn('wait_decision_id', current)
+        self.assertNotIn('wait_evidence', current)
+        self.assertEqual('PDF', current['decisions'][0]['value'])
+        paused = record.merge_patch(previous, {**patch, 'status': 'paused', 'wait_reason': '用户要求暂停'})
+        self.assertEqual('paused', paused['status'])
 
     def test_source_bytes_change_is_rejected(self):
         preview = self.prepare()
@@ -241,6 +313,9 @@ flowchart TD
             checks=dict.fromkeys(record.workflow.DECISION_REVIEW_CHECKS +
                                  record.workflow.GENERATED_RECORD_REVIEW_CHECKS, True))
         self.assertTrue(record.finalize(self.root, self.summary, review)['ok'])
+        review['semantic_review']['question_basis']['source_ref'] = dict(self.ref, end=9999)
+        with self.assertRaisesRegex(ValueError, 'source_ref does not address original material'):
+            record.finalize(self.root, self.summary, review)
 
     def test_changes_readback_only_includes_turn_and_pending_question_when_rows_are_unchanged(self):
         self.request.update(readback='changes', patch=dict(status='continue', next_action='确定周报交付格式'))
@@ -571,6 +646,8 @@ flowchart TD
     def test_paused_discussion_resumes_only_on_a_fresh_instruction(self):
         preview = self.prepare()
         ref = self.next_message(preview, 'pause', '先暂停。', dict(status='paused', wait_reason='用户暂停'))
+        with self.assertRaisesRegex(ValueError, 'new discussion pause must cite the actual current user message'):
+            self.prepare()
         self.request['patch']['discussion_question_waiver_source_ref'] = ref
         self.request['introduction'] = '已暂停。'
         paused = self.prepare()

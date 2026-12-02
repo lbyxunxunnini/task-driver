@@ -16,3 +16,6 @@ __pycache__/
 
 # 本地项目记忆与会话索引
 .project-context/
+
+# 本地复发问题记录
+/recurring-issues/

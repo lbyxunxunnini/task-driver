@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
 
 import workflow_control as workflow
@@ -114,6 +115,11 @@ def verify_resume(record, previous, previous_turn, patch, paths, sources):
     if previous.get('status') != 'paused' or record['state'].get('status') != 'continue':
         return False
     turn = record['turn']
+    if 'answer' in turn:
+        if (previous_turn and workflow.return_source_is_eligible(turn['id'], previous_turn['id'])
+                and patch.get('resume_source') == turn['answer']):
+            return True
+        raise ValueError('resuming paused task requires a new user message after the pause')
     reference = patch.get('resume_source_ref')
     if reference is None:
         raise ValueError('resuming paused task requires source from the current user message')
@@ -129,7 +135,7 @@ def verify_resume(record, previous, previous_turn, patch, paths, sources):
         record['resume_turns'] = [deepcopy(last)] if last else []
     history = record['resume_turns']
     prior_messages = list(history)
-    if previous_turn:
+    if previous_turn and 'answer' not in previous_turn:
         prior_messages.append(previous_turn)
     for prior in prior_messages:
         position = source_span(prior, paths)
@@ -146,7 +152,7 @@ def materialize(record, sources):
         for row in state.get(group, []):
             if 'source_ref' in row:
                 row['source'] = excerpt(row.pop('source_ref'), sources)
-            elif row.get('status') in RESOLVED or group == 'confirmed_requirements':
+            elif 'task_intake' not in state and (row.get('status') in RESOLVED or group == 'confirmed_requirements'):
                 raise ValueError('resolved record requires original source_ref: ' + str(row.get('id')))
             if 'constraint_source_ref' in row:
                 row['constraint_source'] = excerpt(row.pop('constraint_source_ref'), sources)
@@ -162,13 +168,16 @@ def merge_patch(previous, patch):
     if not isinstance(patch, dict):
         raise ValueError('patch must be an object')
     state = deepcopy(previous)
-    forbidden = {'task_id', 'phase', 'gates', 'plan', 'goals', 'execution_begun',
+    initialized = 'task_intake' in previous
+    forbidden = {'task_id', 'task_intake', 'phase', 'gates', 'plan', 'goals', 'execution_begun',
                  'execution_receipt', 'branch_history', 'interruptions', 'discussion_closed',
                  'wait_evidence', 'discussion_closure_question_source'}
     for key, value in patch.items():
-        if key in forbidden and value != state.get(key):
+        entering_discussion = (key == 'phase' and initialized and previous.get('phase') == 'analysis'
+                               and value == 'discussion')
+        if key in forbidden and value != state.get(key) and not entering_discussion:
             raise ValueError('discussion renderer cannot change this boundary: ' + key)
-        if key.endswith('_source') and value != state.get(key):
+        if not initialized and key.endswith('_source') and value != state.get(key):
             raise ValueError('use an original *_source_ref rather than free text: ' + key)
         if key not in ('decisions', 'confirmed_requirements'):
             state[key] = deepcopy(value)
@@ -187,21 +196,32 @@ def merge_patch(previous, patch):
             if ident in seen:
                 raise ValueError('duplicate record update: ' + ident)
             seen.add(ident)
-            if any(field in update for field in ('source', 'detail_source', 'constraint_source')):
+            if not initialized and any(field in update for field in ('source', 'detail_source', 'constraint_source')):
                 raise ValueError('supply source references; repeated source/detail text is generated')
             old = by_id.get(ident)
             if old is not None:
                 if 'subject' in update and update['subject'] != old.get('subject'):
                     raise ValueError('an existing id must retain its subject: ' + ident)
                 if any(update.get(field, old.get(field)) != old.get(field)
-                       for field in ('value', 'status')) and 'source_ref' not in update:
+                       for field in ('value', 'status')) and not ('source_ref' in update
+                                                                 or initialized and 'source' in update):
                     raise ValueError('changed decision requires an original source_ref: ' + ident)
+                for source_key in ('source', 'detail_source', 'constraint_source'):
+                    if source_key in update and source_key + '_ref' not in update:
+                        old.pop(source_key + '_ref', None)
                 old.update(deepcopy(update))
             else:
                 if not update.get('subject') and key == 'decisions':
                     raise ValueError('new decision requires its subject')
                 records.append(deepcopy(update))
                 by_id[ident] = records[-1]
+    waiting_id = previous.get('wait_decision_id')
+    if (waiting_id and state.get('status') == 'wait_user' and
+            any(row['id'] == waiting_id and row.get('status') != 'pending'
+                for row in state.get('decisions', []))):
+        state['status'] = 'continue'
+    if state.get('status') != 'wait_user':
+        state.pop('wait_decision_id', None)
     # A response being prepared is not evidence of its delivery.
     if state.get('status') == 'continue':
         for key in ('wait_evidence', 'wait_reason', 'discussion_closure_question_source'):
@@ -210,6 +230,14 @@ def merge_patch(previous, patch):
             # The transition checker separately requires a fresh source for resuming.
             for key in ('discussion_question_waiver_source', 'discussion_question_waiver_source_ref'):
                 state.pop(key, None)
+    if state.get('phase') == 'discussion':
+        old_stop = state.get('scope_limited') is True or state.get('local_only') is True
+        for key in ('scope_limited', 'scope_limited_source', 'scope_limited_source_ref',
+                    'local_only', 'local_done', 'local_only_read_only', 'local_only_source', 'local_only_source_ref'):
+            state.pop(key, None)
+        if old_stop and state.get('status') == 'continue':
+            state.pop('discussion_question_waiver_source', None)
+            state.pop('discussion_question_waiver_source_ref', None)
     return state
 
 
@@ -230,6 +258,8 @@ def route_record(state, decision_id=None, *, previous_id=None, legacy_order=Fals
         if legacy_order:
             return 'decision', pending[0]['id'], routed
         eligible = [row['id'] for row in workflow.ready_discussion_questions(state)]
+        if routed.get('decision_id'):
+            eligible = [routed['decision_id']]
         if not eligible:
             raise ValueError('no blocking question is ready; reconcile unresolved decision dependencies')
         if decision_id is None:
@@ -244,6 +274,8 @@ def route_record(state, decision_id=None, *, previous_id=None, legacy_order=Fals
 
 
 def saved_route(record, state):
+    if 'task_intake' in state and state['phase'] == 'analysis':
+        return 'intake', None, workflow.route(state)
     return route_record(state, record.get('decision_id'), legacy_order=record.get('view_version', 1) == 1)
 
 
@@ -275,7 +307,13 @@ def generate_graph(template, state, kind, decision_id, *, legacy_view=False, dep
     # decision labels/current position and new decision edges are projections.
     graph = template.replace('当前位置：', '').replace('当前位置:', '')
     if not re.search(r'(?<![\w-])goal\[', graph):
-        graph += '\n goal["目标"]'
+        goal = state.get('goal') or state.get('task_intake', {}).get('goal', '目标')
+        graph += '\n goal["' + workflow.mermaid_text(goal) + '"]'
+    parents = {}
+    for group in state.get('decision_groups', []):
+        parent = 'group_' + group['id']
+        graph += '\n goal --> ' + parent + '["' + group['id'] + '"]'
+        parents.update(dict.fromkeys(group['items'], parent))
     rows = rows_for(state)
     if legacy_view:
         rows = [(row, status) for row, status in rows if status != 'confirmed']
@@ -292,7 +330,7 @@ def generate_graph(template, state, kind, decision_id, *, legacy_view=False, dep
         pattern = r'(?<![\w-])' + re.escape(ident) + r'\[(?:"[^"\n]*"|[^\]\n]*)\]'
         graph, count = re.subn(pattern, lambda match: definition, graph)
         if not count:
-            graph += '\n goal --> ' + definition
+            graph += '\n ' + parents.get(ident, 'goal') + ' --> ' + definition
         dependencies = row.get('depends_on', [])
         if not isinstance(dependencies, list) or any(not isinstance(key, str) for key in dependencies):
             raise ValueError('depends_on requires a list of record ids: ' + ident)
@@ -301,7 +339,10 @@ def generate_graph(template, state, kind, decision_id, *, legacy_view=False, dep
                 raise ValueError('unknown decision dependency: ' + dependency)
             caption = (dependency_labels or {}).get(ident, {}).get(dependency, '')
             graph += '\n ' + dependency + ' -->' + caption + ' ' + ident
-    if kind != 'decision':
+    if kind == 'intake':
+        label = ('调查事实和待决事项' if state['phase'] == 'analysis' else state['next_action'])
+        graph += '\n goal --> intake_analysis["当前位置：' + workflow.mermaid_text(label) + '"]'
+    elif kind != 'decision':
         label = '当前位置：待发送收口问题' if kind == 'plan_transition' else '当前位置：暂停'
         pattern = r'(?<![\w-])close\[(?:"[^"\n]*"|[^\]\n]*)\]'
         graph, count = re.subn(pattern, lambda match: 'close["' + label + '"]', graph)
@@ -379,7 +420,9 @@ def render(record, state, kind, decision_id, sources):
     text, ntable = TABLE.subn(lambda match: table + '\n' if legacy_view else '', text)
     if ngraph != 1 or ntable != 1:
         raise ValueError('legacy summary must contain one supported Mermaid block and one requirement table')
-    answer = excerpt({key: value for key, value in record['turn'].items() if key != 'id'}, sources)
+    turn = record['turn']
+    answer = (' '.join(turn['answer'].split()) if 'answer' in turn else
+              excerpt({key: value for key, value in turn.items() if key != 'id'}, sources))
     turn_lines = [('本轮消息', record['turn']['id']), ('本轮答复', answer)]
     for label, value in turn_lines:
         text, count = re.subn('^' + label + r'：.*$', lambda match: label + '：' + value if legacy_view else '',
@@ -394,6 +437,8 @@ def render(record, state, kind, decision_id, sources):
         if kind == 'decision':
             row = next(row for row in state['decisions'] if row['id'] == decision_id)
             current = f"当前待决事项：{decision_id} {row['question']}"
+        elif kind == 'intake':
+            current = '当前动作：核对目标相关事实和待决事项'
         elif kind == 'plan_transition':
             current = '当前动作：准备询问是否结束讨论并展示计划与验收目标'
         else:
@@ -434,7 +479,7 @@ def changed_readback(original, saved, previous, current, target, turn, source_pa
     old_lines = dict(zip(before, TABLE.search(original)[0].splitlines()[2:]))
     new_lines = dict(zip(after, TABLE.search(saved)[0].splitlines()[2:]))
     table_fields = {'value', 'status', 'implementation', 'verification'}
-    turn_span = source_span(turn, source_paths)
+    turn_span = None if 'answer' in turn else source_span(turn, source_paths)
     quotes = {}
     for ident in dict.fromkeys((*before, *after)):
         if ident not in affected:
@@ -507,9 +552,12 @@ def atomic_write(path, data, expected):
             stream.flush()
             os.fsync(stream.fileno())
         with summary_write_lock(path.parent):
-            if digest(path.read_bytes()) != expected:
-                raise ValueError('summary changed concurrently; reread before retrying')
-            os.replace(temporary, path)
+            if expected is None:
+                os.link(temporary, path)
+            else:
+                if digest(path.read_bytes()) != expected:
+                    raise ValueError('summary changed concurrently; reread before retrying')
+                os.replace(temporary, path)
             saved = path.read_bytes()
             if saved != data:
                 raise ValueError('summary changed during readback; reread before retrying')
@@ -626,6 +674,23 @@ def retain_replaced_decisions(record, previous, corrections):
             record.setdefault('decision_history', []).append(change)
 
 
+def initialize(summary, request):
+    initial = workflow.intake(request)
+    if initial['action'] != 'initialize_record':
+        raise ValueError('initialize requires the confirmed goal and its actual source')
+    state = initial['state']
+    confirmation = state['task_intake']['confirmation_source']
+    record = {'version': 1, 'view_version': 2, 'state': state, 'sources': [],
+              'turn': {'id': '目标理解确认', 'answer': confirmation}, 'graph_template': 'flowchart TD',
+              'legacy_text': '# 任务摘要\n\n本轮消息：\n本轮答复：\n\n```mermaid\nflowchart TD\n```\n\n'
+                             + generate_table({'decisions': []}) + '\n'}
+    text, _ = render(record, state, 'intake', None, {})
+    summary.parent.mkdir(parents=True, exist_ok=True)
+    saved = atomic_write(summary, text.encode('utf-8'), None)
+    return {'ok': True, 'action': 'continue_analysis', 'record_sha256': digest(saved), 'state': state,
+            'summary_readback': saved.decode('utf-8').split(START, 1)[0].rstrip()}
+
+
 def prepare(project, summary, request):
     readback = request.get('readback', 'full')
     if readback not in ('full', 'changes'):
@@ -683,6 +748,17 @@ def prepare(project, summary, request):
             or not record['turn']['id'].strip()
             or len(record['turn']['id'].splitlines()) != 1):
         raise ValueError('turn requires a single-line actual message id')
+    inline_turn = 'task_intake' in record['state'] and set(record['turn']) == {'id', 'answer'}
+    if inline_turn and (not isinstance(record['turn']['answer'], str) or not record['turn']['answer'].strip()):
+        raise ValueError('turn.answer requires the actual user message excerpt')
+    if not inline_turn and set(record['turn']) != {'id', 'source_id', 'start', 'end'}:
+        raise ValueError('turn needs the original source range')
+    if previous.get('status') != 'paused' and record['state'].get('status') == 'paused':
+        patch = request.get('patch', {})
+        pause_ref = patch.get('discussion_question_waiver_source_ref')
+        if not (inline_turn and patch.get('discussion_question_waiver_source') == record['turn']['answer']
+                or belongs_to_turn(pause_ref, record['turn'])):
+            raise ValueError('new discussion pause must cite the actual current user message')
     record['introduction'] = request.get('introduction', '')
     if 'overview' in request:
         overview_source(request['overview'], sources, record['turn'])
@@ -694,6 +770,9 @@ def prepare(project, summary, request):
                                                    migrating=migrating)
     retain_replaced_decisions(record, previous_raw, corrections)
     state = materialize(record, sources)
+    if (previous['phase'] == 'analysis' and state['phase'] == 'discussion'
+            and (state.get('analysis_complete') is not True or not state.get('analysis_evidence'))):
+        raise ValueError('entering discussion requires completed analysis and its evidence')
     verified_resume = verify_resume(record, previous_raw, previous_turn, request.get('patch', {}),
                                     source_paths, sources)
     issues = workflow.validate(state) + workflow.validate_transition(
@@ -759,6 +838,13 @@ def finalize(project, summary, review_input):
     semantic = deepcopy(review_input.get('semantic_review'))
     if not isinstance(semantic, dict):
         raise ValueError('caller must supply its actual semantic_review; it is never generated')
+    basis = semantic.get('question_basis')
+    if kind == 'decision' and isinstance(basis, dict) and 'source_ref' in basis:
+        reference = basis.pop('source_ref')
+        quote = excerpt(reference, sources)
+        if not quote:
+            raise ValueError('question_basis source_ref must contain evidence')
+        basis['source'] = f"{reference['source_id']}:{reference['start']}-{reference['end']} {quote}"
     semantic['reviewed_reply_sha256'] = digest(draft)
     handoff = {'kind': kind, 'semantic_review': semantic}
     recorded_table = None
@@ -781,15 +867,29 @@ def finalize(project, summary, review_input):
                                          'turn_id': record['turn']['id'], 'answer': answer},
                                         state.get('branch_history', []), decision_ids=[row['id'] for row in state['decisions']])
     verified = {}
+    inline_sources = False
     for group in ('decisions', 'confirmed_requirements'):
         for row in record['state'].get(group, []):
             if group == 'decisions' and row.get('status') not in RESOLVED:
+                continue
+            if ('task_intake' in state and ('source_ref' not in row or
+                    group == 'confirmed_requirements' and 'constraint_source_ref' not in row
+                    and row.get('constraint_source'))):
+                inline_sources = True
+            if 'source_ref' not in row:
                 continue
             verified[row['id']] = {'source': excerpt(row['source_ref'], sources)}
             if group == 'confirmed_requirements' and 'constraint_source_ref' in row:
                 verified[row['id']]['constraint_source'] = excerpt(row['constraint_source_ref'], sources)
     errors = workflow.validate(state) + workflow.validate_discussion_final(
-        state, draft, handoff, graph, verified_sources=verified, recorded_table=recorded_table)
+        state, draft, handoff, graph, verified_sources=None if inline_sources else verified,
+        recorded_table=recorded_table)
+    if inline_sources:
+        for name in workflow.GENERATED_RECORD_REVIEW_CHECKS:
+            error = 'discussion semantic review check failed: ' + name
+            checks = semantic.get('checks')
+            if (not isinstance(checks, dict) or checks.get(name) is not True) and error not in errors:
+                errors.append(error)
     result = {'ok': not errors, 'errors': errors}
     if errors:
         workflow.add_error_diagnostics(result, state)
@@ -802,7 +902,7 @@ def finalize(project, summary, review_input):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=('inspect', 'prepare', 'finalize'))
+    parser.add_argument('mode', choices=('initialize', 'inspect', 'prepare', 'finalize'))
     parser.add_argument('--project', required=True)
     parser.add_argument('--summary', required=True)
     parser.add_argument('--source', action='append', default=[])
@@ -811,10 +911,15 @@ def main():
     args = parser.parse_args()
     try:
         project = Path(args.project).resolve()
+        if not project.is_dir():
+            raise ValueError('project directory must exist')
         summary = local_path(project, args.summary)
-        if summary.suffix != '.md' or not summary.is_file():
+        if summary.suffix != '.md' or (args.mode != 'initialize' and not summary.is_file()):
             raise ValueError('use an existing authorized Markdown task summary')
-        if args.mode == 'inspect':
+        if args.mode == 'initialize':
+            request = json.load(sys.stdin) if args.request == '-' else load_json(local_path(project, args.request))
+            result = initialize(summary, request)
+        elif args.mode == 'inspect':
             data = summary.read_bytes()
             canonical = parse_record(data.decode('utf-8').replace('\r\n', '\n'))
             if canonical is not None:
@@ -827,9 +932,11 @@ def main():
                                 'lines': len(source.decode('utf-8').splitlines())})
             result = {'ok': True, 'record_sha256': digest(data), 'canonical': canonical, 'sources': sources}
         elif args.mode == 'prepare':
-            result = prepare(project, summary, load_json(local_path(project, args.request)))
+            request = json.load(sys.stdin) if args.request == '-' else load_json(local_path(project, args.request))
+            result = prepare(project, summary, request)
         else:
-            result = finalize(project, summary, load_json(local_path(project, args.review)))
+            review = json.load(sys.stdin) if args.review == '-' else load_json(local_path(project, args.review))
+            result = finalize(project, summary, review)
     except (ValueError, KeyError, TypeError, OSError) as error:
         result = {'ok': False, 'errors': [str(error)]}
     print(json.dumps(result, ensure_ascii=False))

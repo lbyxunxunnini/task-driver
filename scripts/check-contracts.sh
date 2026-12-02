@@ -63,7 +63,7 @@ check_patterns SKILL.md '^## 状态与主控职责' '^## 阶段转换' '^## 展�
   '明确的范围内委托' '明确的内容确认豁免' '明确的目标确认豁免' \
   '请求中可直接判断的最终结果或通过条件' '禁止把笼统的.*当作可直接判断的条件' \
   '独立复核必须采用用户明确选择' '用户明确委托模型决定时，模型必须' \
-  '用户明确限定本轮只交付指定内容' 'superseded' 'goals.included' 'evidence_map' \
+  '同一条回复接回主线' 'superseded' 'goals.included' 'evidence_map' \
   'completion_basis' 'unverified_goals' '^## 不可短路主控' 'plan.steps' 'execution begin' \
   '已确认的条件有记录来源且未变化时必须复用' '推进必须遵守\[固定链路\]'
 check_patterns references/analysis.md '用户目标 → 实际使用过程' '必须先核实可查事实' '禁止把当前不运行支付视为删除支付覆盖' \
@@ -113,8 +113,8 @@ check_patterns references/state-recovery.md '同一任务必须维护唯一的' 
   '禁止据此产生或恢复子代理授权' 'included' 'excluded' 'evidence_map'
 check_patterns references/workflow-control.md 'interruptions' 'reconcile_interruption' \
   'resume_point' 'original_state_errors' '`final`' 'draft_reply' 'discussion_handoff' \
-  '最后一条非空正文必须是一个问题' 'scope_limited' 'handle_operation_failure' \
-  'scope_complete' 'superseded_goals' 'host_goal_sync' 'semantic_review' \
+  '最后一条非空正文必须是一个问题' 'question_basis' 'handle_operation_failure' \
+  '局部结果必须在同轮交付' 'superseded_goals' 'host_goal_sync' 'semantic_review' \
   '无需逐字复制' '问题是否扣题.*必须由主控核对' 'goals.presented:true' 'plan.presented' \
   'review_id' 'authorization_source' 'presentation_id' 'incomplete_plan_delivered' \
   'goals.included' 'goals.excluded' 'goals.evidence_map' 'completion_basis' 'unverified_goals' \
@@ -145,13 +145,13 @@ check_patterns references/templates.md '进度锚点交接模板' '引用与展�
 check_patterns tests/dialogue-contracts/discussion-continuity-dedup.md '首次方案讨论前创建或续用唯一任务摘要' '无权写入时在对话上下文维护同等状态'
 check_patterns tests/dialogue-contracts/progress-anchor.md '不触发' '阶段结果' '不恢复子代理授权'
 check_patterns tests/dialogue-contracts/discussion-transition.md '最终提问门禁' '回答后仍有影响方案的待决项' \
-  '最后一条实质内容不再是问题' '明确限定本轮只交付指定内容' \
+  '最后一条实质内容不再是问题' '用户明确暂停或任务已经结束' \
   '`discussion_handoff` 使用 `decision`' '`discussion_handoff` 使用 `plan_transition`' \
   'semantic_review' '不是唯一合法措辞' '方案 A 值得做' '评价不等于选择'
 check_patterns tests/dialogue-contracts/acceptance-goal-discussion.md 'evidence_map' \
   'evidence_map 证据' 'superseded' 'completion_basis:user_requested' 'completion_report' 'unverified_goals'
 check_patterns tests/dialogue-contracts/end-to-end-small-case.md 'evidence_map'
-check_patterns tests/dialogue-contracts/routing-control.md '用户明确“本轮只交付计划与目标或其他指定局部内容”' \
+check_patterns tests/dialogue-contracts/routing-control.md '用户将最终交付改为一份报告' \
   '先返回 `check_operation`'
 check_patterns tests/dialogue-contracts/deferred-goal-tools.md '用户变更目标或接受部分结果' \
   '将旧目标标记为 `superseded`' '不因宿主限制把用户已接受的结果改写成受阻' 'local_goal_id' \
