@@ -25,17 +25,6 @@ COMPLETION_BASES = {'evidence', 'user_requested'}
 GOAL_TRACKING_MODES = {'host', 'plan', 'conversation', 'unavailable'}
 GOAL_TRACKING_FALLBACK_MODES = {'plan', 'conversation'}
 STEP_STATUSES = {'pending', 'in_progress', 'done', 'blocked'}
-INTAKE_ASSENT = re.compile(
-    r'(?:^|[，,。；;！!\n])\s*(?:是(?:的|这样)?|对(?:的)?|正确|准确|没错|没问题|就是这个意思|'
-    r'(?:我)?(?:确认|同意)(?:这个|上述|该)?(?:目标|范围|理解)|'
-    r'(?:目标(?:理解)?|(?:你的|这个|上述)?理解|(?:这个|上述)?范围)(?:是|都)?(?:没问题|准确|正确|对了?)|'
-    r'yes|correct|exactly|agreed)(?=$|[，,。；;！!\n\s])', re.IGNORECASE
-)
-INTAKE_CONFIRMATION_DEFERRED = re.compile(
-    r'(?:再(?:跟你|和你|由我|来)?|还没(?:有)?|尚未|暂(?:时)?不)(?:正式)?确认'
-    r'|(?:目标|范围|理解)(?:还|仍|仍然)?(?:不对|不准确|不正确|有误|待确认)'
-    r'|\b(?:not (?:yet )?(?:confirmed|correct)|confirm (?:it |that )?later)\b', re.IGNORECASE
-)
 AUTHORIZATION_GATES = ('execution', 'subagents')
 AUTHORIZATION_OPTIONS = {
     ('execution', 'subagents'): ('执行，开启独立复审', '执行，不开启独立复审', '不执行，继续讨论'),
@@ -125,6 +114,9 @@ DECISION_REVIEW_CHECKS = (
 TRANSITION_REVIEW_CHECKS = (
     'transition_intent',
     'no_blocking_pending_decisions',
+    'source_meaning_preserved',
+    'requirements_covered',
+    'no_new_material_choices',
     'single_question',
     'no_trailing_content',
 )
@@ -922,10 +914,6 @@ def validate(s):
                                       {'goal', 'confirmation_question', 'confirmation_source'})
                 or any(not isinstance(value, str) or not value.strip() for value in entry.values())):
             errors.append('task_intake requires the confirmed goal and its confirmation source')
-        elif 'confirmation_question' in entry and not intake_confirmed(
-                entry['goal'], entry['confirmation_question'], entry['confirmation_source'],
-                require_generated_question=False):
-            errors.append('task_intake evidence does not confirm the presented goal')
         if any(isinstance(ident, str) and (not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]*', ident)
                 or ident in ('goal', 'review', 'close', 'intake_analysis') or ident.startswith('group_'))
                 for ident in ids):
@@ -2060,9 +2048,6 @@ def route(s):
                               reason='等待用户明确同意返回，保留原待答点')
             else:
                 pending = point['next_action']
-                evidence = point.get('wait_evidence')
-                if point['status'] == 'wait_user' and evidence.strip().endswith(('？', '?')):
-                    pending = evidence.strip().rstrip('？?')
                 destination = frames[-2]['request'] if len(frames) > 1 else '原任务'
                 result.update(action='ask_return_to_main',
                               question=f'是否回到{destination}，继续「{pending}」？')
@@ -2325,66 +2310,34 @@ def validate_execution_confirmation(previous, current, *, renewing):
 def validate_authorization_evidence(state):
     gates = state['gates']
     evidence = state.get('authorization_evidence')
-    intake = state.get('task_intake')
-    if evidence is None and not (isinstance(intake, dict) and 'confirmation_question' in intake):
-        if (gates.get('execution') == gates.get('subagents') and
-                re.fullmatch(r'(?:用户[：:]\s*)?(?:开始|开始执行|执行)[。！!]?',
-                             str(gates.get('subagents', '')).strip())):
-            return ['a bare start only authorizes execution']
-        return []
-    if not isinstance(evidence, dict) or set(evidence) != set(AUTHORIZATION_GATES):
-        return ['begin requires authorization_evidence for execution and independent review']
     scope = state.get('execution_scope')
     policy = scope.get('subagent_policy') if isinstance(scope, dict) else {}
     review = policy.get('review') if isinstance(policy, dict) else None
+    if evidence is None:
+        evidence = {}
+    if not isinstance(evidence, dict) or evidence.keys() - set(AUTHORIZATION_GATES):
+        return ['begin requires authorization_evidence for execution and independent review']
     errors = []
     for gate in AUTHORIZATION_GATES:
-        entry = evidence[gate]
-        if (not isinstance(entry, dict)
-                or set(entry) not in ({'source', 'answer'}, {'source', 'answer', 'prompt'})
+        entry = evidence.get(gate)
+        if (not isinstance(entry, dict) or set(entry) != {'source', 'answer', 'decision'}
                 or any(not isinstance(value, str) or not value.strip() for value in entry.values())
                 or entry['source'] != gates.get(gate)):
-            errors.append(gate + ' requires the actual user answer bound to its gate source')
+            errors.append(gate + ' requires the actual user answer and its assessed decision bound to the gate source')
             continue
-        answer = entry['answer'].strip()
-        if 'prompt' in entry:
-            number = re.fullmatch(r'(?:选择\s*)?([1-3])[。.]?', answer)
-            index = int(number.group(1)) - 1 if number else -1
-            titles = authorization_menu(entry['prompt'])
-            selected = titles[index] if 0 <= index < len(titles) else ''
-            execution_ok = selected in (*AUTHORIZATION_OPTIONS[('execution', 'subagents')][:2], '授权执行')
-            review_ok = selected in (('执行，开启独立复审', '开启独立复审') if review == 'enabled'
-                                     else ('执行，不开启独立复审', '不开启独立复审'))
-        else:
-            execution_ok = (bool(re.search(r'(?:^|[，,。；;\n])\s*(?:我)?(?:开始(?:执行|实施)?|(?:同意|授权|可以)执行)'
-                                           r'(?=$|[，,。；;！!\s]|并)', answer))
-                            and not re.search(r'暂不(?:开始|执行)|不要(?:开始|执行)', answer))
-            no_review = bool(re.search(r'(?:不(?:开启|开|启用|用|要|安排)|关闭|取消)\s*'
-                                       r'(?:子代理|独立复[审核])', answer))
-            yes_review = bool(re.search(r'(?:开启|启用|使用|用|安排|授权)\s*'
-                                        r'(?:子代理|独立复[审核])', answer))
-            delegated = bool(re.search(r'(?:子代理|独立复[审核]).{0,12}(?:你决定|你来定)|'
-                                       r'(?:你决定|你来定).{0,12}(?:子代理|独立复[审核])', answer))
-            review_ok = delegated or (not no_review and yes_review if review == 'enabled' else no_review)
-        if not (execution_ok if gate == 'execution' else review_ok):
-            errors.append(gate + ' answer does not authorize the recorded action')
+        allowed = ('start',) if gate == 'execution' else (review, 'delegated')
+        if entry['decision'] not in allowed:
+            errors.append(gate + ' assessment does not authorize the recorded action')
+    if not errors and all(isinstance(evidence.get(gate), dict) for gate in AUTHORIZATION_GATES):
+        execution, independent = (evidence[gate] for gate in AUTHORIZATION_GATES)
+        if execution.get('source') == independent.get('source') and execution.get('answer') != independent.get('answer'):
+            errors.append('the same authorization source must retain the same complete user answer')
     return errors
 
 
-def authorization_menu(reply):
-    for options in AUTHORIZATION_OPTIONS.values():
-        numbered = re.findall(r'(?m)^[ \t]*([1-3])[.、][ \t]*(.*)$', reply)
-        if (len(numbered) == len(options)
-                and all(number == str(index) and re.match(re.escape(label) + r'(?:$|[（(。:：\s])',
-                                                         text.replace('**', '').strip())
-                        for index, ((number, text), label) in enumerate(zip(numbered, options), 1))):
-            return options
-    return ()
-
-
-def discussion_final_line(reply):
-    lines = [line.strip() for line in reply.splitlines() if line.strip()]
-    return lines[-1] if lines else ''
+def review_matches_draft(reply, review):
+    return (isinstance(reply, str) and bool(reply.strip()) and isinstance(review, dict)
+            and review.get('reviewed_reply_sha256') == hashlib.sha256(reply.encode('utf-8')).hexdigest())
 
 
 def validate_plan_final(state, reply, payload, routed):
@@ -2399,17 +2352,18 @@ def validate_plan_final(state, reply, payload, routed):
         options = routed.get('authorization_options', [])
         if not options:
             return []
-        if authorization_menu(reply) != tuple(options):
-            return ['show the authorization options for the actual missing gates']
+        review = payload.get('semantic_review')
+        if not review_matches_draft(reply, review):
+            return ['authorization options review must bind the complete reply']
+        if review.get('authorization_options') != options:
+            return ['authorization options review must cover the actual missing gates']
         scope = state.get('execution_scope') or {}
         required = (state.get('independent_review_required_source') or
                     scope.get('independent_review_required_source'))
+        checks = ('options_match_text', 'authorization_boundary_preserved')
         if 'subagents' in routed['authorization_missing'] and required:
-            if '缺少独立审查证据时，只交付阶段结果' not in reply:
-                return ['explain the completion limit when independent review is required']
-        elif re.search(r'独立复[审核].{0,8}(?:待完成|以后补|先保留)', reply):
-            return ['do not defer optional independent review after it is disabled']
-        return []
+            checks += ('required_review_completion_limit',)
+        return validate_semantic_review(review, 'authorization_options', extra_checks=checks)
     revision = (action == 'continue_current_phase' and state['plan']['presented'] is True and
                 not missing_goal_presentation(state))
     if not (action == 'present_plan' or supplement or revision):
@@ -2418,28 +2372,23 @@ def validate_plan_final(state, reply, payload, routed):
             op.get('blocks_next') is True and op['status'] in ('running', 'unknown', 'failed')
             for op in state.get('operations', []))):
         return ['formal plan supplement has pending decisions, unchecked coverage, or a blocking operation']
-    return validate_plan_coverage(reply, payload.get('plan_coverage'))
+    requirements = payload.get('plan_coverage')
+    review = payload.get('semantic_review')
+    errors = validate_plan_coverage(requirements)
+    if not review_matches_draft(reply, review):
+        return errors + ['formal plan review must bind the complete reply']
+    return errors + validate_semantic_review(
+        review, 'formal_plan', extra_checks=('coverage_complete', 'conditions_and_results_match', 'no_scope_drift'))
 
 
-def validate_plan_coverage(reply, requirements):
-    """Check that the source-derived requirements have an actionable test in the draft."""
+def validate_plan_coverage(requirements):
     if not isinstance(requirements, list) or not requirements:
         return ['formal plan requires a nonempty plan_coverage list']
-    paragraphs = [' '.join(part.split()) for part in re.split(r'\n\s*\n', reply)]
-    errors = []
-    for index, requirement in enumerate(requirements):
-        label = f'plan_coverage[{index}]'
-        if not isinstance(requirement, dict) or any(
+    return [f'plan_coverage[{index}] requires source, trigger, and expected'
+            for index, requirement in enumerate(requirements)
+            if not isinstance(requirement, dict) or any(
                 not isinstance(requirement.get(field), str) or not requirement[field].strip()
-                for field in ('source', 'trigger', 'expected')):
-            errors.append(label + ' requires source, trigger, and expected')
-            continue
-        trigger = ' '.join(requirement['trigger'].split())
-        expected = ' '.join(requirement['expected'].split())
-        if trigger == expected or not any(
-                trigger in paragraph and expected in paragraph for paragraph in paragraphs):
-            errors.append(f'{label} ({requirement["source"]}) is missing a trigger or expected result in the draft')
-    return errors
+                for field in ('source', 'trigger', 'expected'))]
 
 
 def matches_file_quote(reference):
@@ -2547,28 +2496,6 @@ def validate_semantic_review(review, kind, decision_id=None, extra_checks=()):
     return errors
 
 
-def count_questions_outside_code(reply):
-    """Count visible question marks as a structural heuristic, not a semantic judgment."""
-    count = 0
-    in_fence = False
-    for line in reply.splitlines():
-        stripped = line.strip()
-        if stripped.startswith('```'):
-            in_fence = not in_fence
-            continue
-        if in_fence:
-            continue
-        if re.match(r'^\s*\[[^\]]+\]:\s+\S*\?\S*', line):
-            continue
-        visible = re.sub(r'`[^`]*`|https?://\S+', '', line)
-        visible = re.sub(r'\]\([^)]*\?[^)]*\)', ']', visible)
-        visible = re.sub(r'“[^”\n]*[?？][^”\n]*”|"[^"\n]*[?？][^"\n]*"|「[^」\n]*[?？][^」\n]*」|『[^』\n]*[?？][^』\n]*』|‘[^’\n]*[?？][^’\n]*’|\'[^\'\n]*[?？][^\'\n]*\'', '', visible)
-        visible = re.sub(r'(?<!\w)(?:https?://|www\.|/|\.\.?/)[^\s，。；！？]*\?[^\s，。；！？]*', '', visible)
-        visible = re.sub(r'(?<!\w)(?:www\.)?[A-Za-z0-9][A-Za-z0-9._~:/#\[\]@!$&()*+,;=%-]*\?[A-Za-z0-9][A-Za-z0-9._~:/#\[\]@!$&()*+,;=%-]*', '', visible)
-        count += visible.count('?') + visible.count('？')
-    return count
-
-
 def validate_choice_basis(basis, decisions):
     resolved = {item['id']: item.get('value') or item.get('subject') for item in decisions
                 if isinstance(item, dict) and isinstance(item.get('id'), str)
@@ -2642,19 +2569,15 @@ def validate_closure_reply(reply, handoff, state, recorded_graph=None, *, verifi
     resolved = [row for row in decisions if isinstance(row, dict)
                 and row.get('status') in ('decided', 'delegated', 'excluded')]
     items = [(row, 'confirmed') for row in requirements] + [(row, row['status']) for row in resolved]
-    lines = [line.strip() for line in reply.splitlines() if line.strip()]
-    if lines and lines[0] == '**任务驱动 · 讨论阶段**':
-        lines.pop(0)
     plan = state.get('plan')
     plan_presented = isinstance(plan, dict) and plan.get('presented') is True
-    overview = contains_internal_overview(reply)
+    overview = bool(handoff.get('overview_request_source')) or contains_internal_overview(reply, recorded_graph)
     strict = review.get('reviewer') == 'main' or overview or bool(requirements and not resolved)
     if not items and (strict or not plan_presented):
         return ['first closure requires sourced confirmed requirements or resolved decisions']
 
     rows = []
     identifiers = set()
-    expected = []
     for item, status in items:
         ident = item.get('id')
         value = item.get('value') or item.get('subject')
@@ -2665,7 +2588,6 @@ def validate_closure_reply(reply, handoff, state, recorded_graph=None, *, verifi
         if ident in identifiers:
             return ['closure record ids must be unique']
         identifiers.add(ident)
-        sources = [item.get('source'), item.get('detail_source'), value]
         # Only the file-backed renderer supplies this map, after resolving and
         # checking immutable source references. CLI JSON cannot enable this path.
         bound = verified_sources.get(ident) if verified_sources is not None else None
@@ -2676,18 +2598,8 @@ def validate_closure_reply(reply, handoff, state, recorded_graph=None, *, verifi
             constraint = item.get('constraint_source')
             if bound is not None and bound.get('constraint_source') != constraint:
                 return ['generated requirement requires its verified original constraint']
-            if (not isinstance(item.get('source'), str) or not isinstance(constraint, str)
-                    or (bound is None and (value not in item['source'] or action not in constraint))):
-                return ['confirmed requirement needs its wording and unique implementation in their respective sources']
-            sources.append(constraint)
-        if bound is not None:
-            # File-backed drafts derive these proposals from the reviewed record.
-            # They can qualify a display label, never serve as new source evidence.
-            sources.extend((action, check))
-        elif strict or status == 'confirmed':
-            if not all(any(isinstance(source, str) and part in source for source in sources)
-                       for part in (action, check)):
-                return ['implementation and verification need supporting record excerpts']
+            if not all(isinstance(part, str) and part.strip() for part in (item.get('source'), constraint)):
+                return ['confirmed requirement needs its original source and implementation constraint']
         dependencies = item.get('depends_on', [])
         if overview and (not re.fullmatch(r'[\w.-]+', ident) or not isinstance(dependencies, list)
                          or not all(isinstance(key, str) and key != ident for key in dependencies)):
@@ -2695,15 +2607,13 @@ def validate_closure_reply(reply, handoff, state, recorded_graph=None, *, verifi
         label = value
         if 'business_context' in item:
             context = item['business_context']
-            if (not isinstance(context, str) or not context.strip() or len(context.splitlines()) != 1
-                    or not any(isinstance(source, str) and context in source for source in sources)):
-                return ['business_context must quote a distinguishing context from the same record']
+            if not isinstance(context, str) or not context.strip() or len(context.splitlines()) != 1:
+                return ['business_context requires one distinguishing context line']
             label = f'{value}（{context}）'
         rows.append((ident, label, action, check, status, dependencies))
-        expected.append(f'{label}：{action}，核验时{check}。')
 
-    body = lines[:-1]
     if overview:
+        body = [line.strip() for line in reply.splitlines() if line.strip()]
         if any(key not in identifiers for row in rows for key in row[-1]):
             return ['overview dependency must reference a displayed requirement']
         if len({' '.join(row[1].split()) for row in rows}) != len(rows):
@@ -2758,34 +2668,18 @@ def validate_closure_reply(reply, handoff, state, recorded_graph=None, *, verifi
             spans.append((start, end))
         if not spans:
             return ['task overview requires a complete graph or requirement table']
-        body = [line for index, line in enumerate(body)
-                if not any(start <= index < end for start, end in spans)]
-        remaining = [re.sub(r'^(?:>[ \t]*)+', '', line) for line in body]
-        if any(line in ('讨论图', '要求表') or table_cells(line) == REQUIREMENT_COLUMNS or
-               re.match(r'^(?:flowchart|graph)\s+(?:TD|TB|LR|RL|BT)\b', line)
-               for line in remaining):
+        remaining = [re.sub(r'^(?:>[ \t]*)+', '', line) for index, line in enumerate(body)
+                     if not any(start <= index < end for start, end in spans)]
+        if (any(line in ('讨论图', '要求表') for line in remaining)
+                or contains_internal_overview('\n'.join(remaining), recorded_graph)):
             return ['task overview contains an unmatched graph or table']
-    body = [line.removeprefix('- ') for line in body]
-    if strict and (not lines or lines[-1] != '是否结束讨论并开始展示正式计划和验收目标？'):
-        return ['self-reviewed closure requires a separate closure question']
-    for line in expected:
-        if body.count(line) != 1:
-            return ['closure must show each recorded implementation and verification exactly once']
-        body.remove(line)
-    if body:
-        digest = hashlib.sha256(reply.encode('utf-8')).hexdigest()
-        if (review.get('reviewed_reply_sha256') != digest or
-                not isinstance(review.get('checks'), dict) or
-                review['checks'].get('no_new_material_choices') is not True):
-            return ['additional closure prose requires a full-draft semantic review with no new material choices']
     if review.get('reviewer') == 'independent' or (
             requirements and all(row['status'] == 'excluded' for row in resolved)):
         return []
-    return validate_selected_approach(handoff.get('approach_basis'), resolved,
-                                      verified_sources=verified_sources)
+    return validate_selected_approach(handoff.get('approach_basis'), resolved)
 
 
-def validate_selected_approach(approach, decisions, *, verified_sources=None):
+def validate_selected_approach(approach, decisions):
     """Verify a material choice against the original decision evidence."""
     if not isinstance(approach, dict):
         return ['self-reviewed closure requires approach_basis for the actual solution']
@@ -2796,11 +2690,6 @@ def validate_selected_approach(approach, decisions, *, verified_sources=None):
     if (not decision or not isinstance(quote, str) or not quote.strip()
             or not isinstance(decision.get('source'), str) or quote not in decision['source']):
         return ['approach_basis must cite the selected approach and its source quotation']
-    bound = verified_sources.get(decision['id']) if verified_sources is not None else None
-    source_verified = isinstance(bound, dict) and bound.get('source') == decision['source']
-    if (not source_verified and decision['status'] == 'decided'
-            and (not isinstance(decision.get('value'), str) or decision['value'] not in quote)):
-        return ['selected approach must occur in the cited decision wording']
     return []
 
 
@@ -2809,7 +2698,7 @@ def validate_discussion_final(s, reply, handoff, recorded_graph=None, *, verifie
     """Validate a discussion question, explicit pause, completion, or actual tool wait."""
     if not isinstance(s, dict):
         return []
-    if s.get('phase') == 'discussion' and isinstance(reply, str) and contains_internal_overview(reply):
+    if s.get('phase') == 'discussion' and isinstance(reply, str) and contains_internal_overview(reply, recorded_graph):
         source = handoff.get('overview_request_source') if isinstance(handoff, dict) else None
         if not isinstance(source, str) or not source.strip():
             return ['showing the discussion diagram or requirement table requires an explicit user request']
@@ -2817,47 +2706,32 @@ def validate_discussion_final(s, reply, handoff, recorded_graph=None, *, verifie
     old_frames = previous.get('interruptions', []) if isinstance(previous, dict) else []
     # The CLI validates the adjacent transition before accepting an archived result.
     held_frame = frames[-1] if isinstance(frames, list) and frames else None
-    if old_frames and len(old_frames) == len(frames or []) + 1:
-        archived = old_frames[-1]
-        if (unrelated_closed(archived) and interruption_delivery_source(archived)
-                and re.search(r'(?m)^[ \t]*' + re.escape(archived['result_evidence'].strip()) + r'[ \t]*$', reply)):
-            return ['interruption result already delivered; do not repeat it in the main handoff']
-        if not interruption_delivery_source(archived):
-            held_frame = archived
+    archived = old_frames[-1] if old_frames and len(old_frames) == len(frames or []) + 1 else None
+    if archived and not interruption_delivery_source(archived):
+        held_frame = archived
     if isinstance(held_frame, dict) and unrelated_closed(held_frame) and (
             interruption_holds_main(s) or held_frame.get('return_answer') == 'no'):
         if interruption_delivery_source(held_frame):
             return ['interruption result already delivered; wait for explicit return consent']
-        body = reply.strip().removeprefix('**任务驱动 · 讨论阶段**').strip()
-        exact_refusal_result = (held_frame.get('return_answer') == 'no'
-                                and body == held_frame.get('result_evidence', '').strip())
-        if not body or (not exact_refusal_result and count_questions_outside_code(reply)):
-            return ['deliver the interruption result without a question while the main task is held']
-        # A paraphrase can be reviewed, but that review must belong to this exact draft.
-        paraphrased_refusal_result = held_frame.get('return_answer') == 'no' and not exact_refusal_result
-        if s.get('phase') != 'discussion' and not paraphrased_refusal_result:
-            return []
         if not isinstance(handoff, dict) or handoff.get('kind') != 'waived':
-            return ['held discussion requires the waived handoff for its interruption result']
+            return ['held task requires the waived handoff for its interruption result']
         if held_frame.get('return_answer') != 'no' and not s.get('discussion_question_waiver_source'):
             return ['discussion question waiver requires source']
         review = handoff.get('semantic_review')
-        if paraphrased_refusal_result and (not isinstance(review, dict) or
-                review.get('reviewed_reply_sha256') != hashlib.sha256(reply.encode('utf-8')).hexdigest()):
+        if not review_matches_draft(reply, review):
             return ['interruption result review must bind the complete result-only reply']
         return validate_semantic_review(review, 'waived', extra_checks=('result_delivered',))
     if isinstance(frames, list) and frames and not validate_interruptions(s) and unrelated_closed(frames[-1]):
         action = route(s)
         if action['action'] == 'ask_return_to_main':
-            lines = reply.rstrip().splitlines()
-            body = [line.strip() for line in lines[:-1] if line.strip()]
-            if body[:1] == ['**任务驱动 · 讨论阶段**']:
-                body.pop(0)
-            if (not body or
-                    discussion_final_line(reply) != action['question'] or
-                    count_questions_outside_code(reply) != 1):
-                return ['closed unrelated branch requires only the return question after its result']
-            return []
+            if not isinstance(handoff, dict) or handoff.get('kind') != 'return_to_main':
+                return ['return question requires the return_to_main handoff']
+            review = handoff.get('semantic_review')
+            if not review_matches_draft(reply, review):
+                return ['return question review must bind the complete reply']
+            return validate_semantic_review(review, 'return_to_main',
+                                            extra_checks=('result_delivered', 'target_is_current',
+                                                          'single_question', 'no_trailing_content'))
         if action['action'] == 'wait_interruption':
             return ['wait for explicit return consent before a main-task handoff']
     if s.get('phase') == 'planning' and discussion_transition_waiting(s):
@@ -2867,6 +2741,8 @@ def validate_discussion_final(s, reply, handoff, recorded_graph=None, *, verifie
             route(s).get('action') != 'present_plan'):
         return ['first formal plan presentation requires confirmed discussion transition']
     if s.get('phase') != 'discussion':
+        if handoff is not None:
+            return ['discussion handoff requires the discussion phase or a current interruption']
         return []
     if not isinstance(handoff, dict):
         return ['discussion final requires discussion_handoff']
@@ -2887,12 +2763,6 @@ def validate_discussion_final(s, reply, handoff, recorded_graph=None, *, verifie
         return ['discussion final blocked by unresolved operation: ' + ', '.join(blocking_operations)]
     if kind not in ('decision', 'plan_transition', 'waived', 'tool_wait'):
         return ['discussion_handoff.kind must be decision, plan_transition, waived, or tool_wait']
-    # A requested generated table can quote several pending questions. Only
-    # count the surrounding reply after matching the complete, verified block.
-    question_body = reply
-    if recorded_table and handoff.get('overview_request_source'):
-        question_body = re.sub(r'(?m)^' + re.escape(recorded_table) + r'$', '', reply, count=1)
-    question_count = count_questions_outside_code(question_body)
     waiver = s.get('discussion_question_waiver_source')
     routed = route(s)
     route_action = routed.get('action')
@@ -2904,10 +2774,10 @@ def validate_discussion_final(s, reply, handoff, recorded_graph=None, *, verifie
     )
     if verified_sources is not None:
         extra_review_checks += GENERATED_RECORD_REVIEW_CHECKS
-        if (not isinstance(handoff.get('semantic_review'), dict)
-                or handoff['semantic_review'].get('reviewed_reply_sha256')
-                != hashlib.sha256(reply.encode('utf-8')).hexdigest()):
-            return ['generated record review must bind the complete reply']
+    if archived and unrelated_closed(archived) and interruption_delivery_source(archived):
+        extra_review_checks += ('no_duplicate_interruption_result',)
+    if not review_matches_draft(reply, handoff.get('semantic_review')):
+        return ['discussion review must bind the complete reply']
     review_errors = validate_semantic_review(
         handoff.get('semantic_review'), kind, handoff.get('decision_id'),
         extra_checks=extra_review_checks,
@@ -2923,8 +2793,6 @@ def validate_discussion_final(s, reply, handoff, recorded_graph=None, *, verifie
             review_errors.append('discussion tool wait cannot bypass available work or a pending plan request')
         if s.get('coverage_checked') is not True:
             review_errors.append('discussion final requires coverage_checked before handoff')
-        if question_count != 0:
-            review_errors.append('discussion tool wait final must not add a question')
         return review_errors
     if kind == 'waived':
         if not isinstance(waiver, str) or not waiver.strip():
@@ -2933,17 +2801,11 @@ def validate_discussion_final(s, reply, handoff, recorded_graph=None, *, verifie
             return ['discussion question waiver only applies to pause or completed task']
         if route_action != s['status']:
             review_errors.append('discussion question waiver conflicts with next action: ' + str(route_action))
-        if question_count != 0:
-            review_errors.append('discussion waiver final must not add a question')
         return review_errors
     if s.get('status') in ('paused', 'complete'):
         return ['discussion final while paused or complete requires handoff kind waived']
 
-    line = discussion_final_line(reply)
-    trimmed = line.rstrip('*_` \t')
     errors = list(review_errors)
-    if question_count != 1 or not trimmed.endswith(('?', '？')):
-        errors.append('discussion final reply must end with exactly one question')
     if s.get('coverage_checked') is not True:
         errors.append('discussion final requires coverage_checked before handoff')
     if route_action == 'present_incomplete_plan':
@@ -2975,8 +2837,6 @@ def validate_discussion_final(s, reply, handoff, recorded_graph=None, *, verifie
             expected_question = decision.get('question')
             if not isinstance(expected_question, str) or not expected_question.strip():
                 errors.append('discussion decision handoff requires the pending decision question')
-            elif s.get('decision_groups') and line != expected_question.strip():
-                errors.append('send the exact question recorded for the selected decision')
     elif kind == 'plan_transition':
         if pending:
             errors.append('discussion plan transition cannot bypass pending decisions')
@@ -3040,15 +2900,12 @@ STATE_REPAIR_HINTS = {
     'plan step action cannot change without a new plan': (
         'plan.steps', '必须核对动作变化对应的计划修订。只有状态或证据变化时，必须沿用原动作。'
         '动作确实变更时，必须用实际修订来源更新计划，并保留未受影响的步骤进度。'),
-    'additional closure prose requires a full-draft semantic review with no new material choices': (
-        'discussion_handoff.semantic_review',
-        '完整正文复核后，在 semantic_review.checks 内填写 no_new_material_choices:true，'
-        '不是 semantic_review 的直接字段。reviewed_reply_sha256 则直接放在 semantic_review 下，'
-        '值为当前完整 draft_reply 的 UTF-8 SHA-256；正文改变须重新复核并计算哈希。'
-        '发现新增实质选择时不得填写通过，须回到讨论。'),
-    'closure must show each recorded implementation and verification exactly once': (
-        'draft_reply', '每项记录在正文单列一次“原值：做法，核验时验法。”，沿用记录措辞。'
-        '核对遗漏、重复或改写，正文修改后重新语义复核并计算已有哈希。'),
+    'discussion review must bind the complete reply': (
+        'discussion_handoff.semantic_review.reviewed_reply_sha256',
+        '按实际证据语义复核完整 draft_reply，再填其 UTF-8 SHA-256。正文改动后重新复核。'),
+    'discussion semantic review check failed: requirements_covered': (
+        'discussion_handoff.semantic_review.checks.requirements_covered',
+        '逐项对照已确认要求、做法和验法。补齐遗漏或修正正文，再语义复核。'),
     'approach_basis must cite the selected approach and its source quotation': (
         'discussion_handoff.approach_basis.source_quote',
         'decision_id 必须指向已决定或已落实委托的记录；source_quote 必须逐字摘自该记录的 source。'
@@ -3110,34 +2967,6 @@ def add_error_diagnostics(result, state, previous=None):
                 'hint': '准备展示不等于已经展示。展示来源必须引用实际交付的可核实消息。'
                         '尚未展示时必须保留真实状态，按 next 返回动作展示。禁止填未来回复来通过检查。'
                         '已经展示时必须恢复其真实来源，禁止为绕过检查改成未展示。',
-            }
-        elif error == 'implementation and verification need supporting record excerpts':
-            missing = []
-            for group in ('confirmed_requirements', 'decisions'):
-                records = state.get(group, []) if isinstance(state, dict) else []
-                if not isinstance(records, list):
-                    continue
-                for index, item in enumerate(records):
-                    if not isinstance(item, dict):
-                        continue
-                    if group == 'decisions' and item.get('status') not in ('decided', 'delegated', 'excluded'):
-                        continue
-                    sources = [item.get('source'), item.get('detail_source'),
-                               item.get('value') or item.get('subject')]
-                    if group == 'confirmed_requirements':
-                        sources.append(item.get('constraint_source'))
-                    for field in ('implementation', 'verification'):
-                        value = item.get(field)
-                        if isinstance(value, str) and value and not any(
-                                isinstance(excerpt, str) and value in excerpt for excerpt in sources):
-                            missing.append({'field': f'{group}[{index}].{field}',
-                                            'record_id': item.get('id'), 'actual': value})
-            detail = {
-                'field': 'closure_records',
-                'missing_excerpts': missing,
-                'hint': '所列字段的完整措辞未出现在该条记录的 source、detail_source 或原值中。'
-                        '按真实依据修正措辞，或在 detail_source 引用已形成方案的位置与原文；'
-                        '确认要求也可依据 constraint_source。禁止为通过检查编造依据或用户确认。',
             }
         elif error.startswith(('removed pending decision requires the source that resolved or replaced it: ',
                                'deferring a pending decision requires supporting evidence: ')):
@@ -3209,21 +3038,6 @@ def goal_confirmation_question(goal):
     return f'我理解你的目标是「{goal}」，对吗？'
 
 
-def intake_confirmed(goal, question, answer, *, require_generated_question=True):
-    # Require the scope the user actually saw. The caller verifies the two speakers and turns.
-    presented = re.sub(r'\s+', ' ', question).strip()
-    goal = re.sub(r'\s+', ' ', goal).strip()
-    actual_question = (presented.endswith(goal_confirmation_question(goal)) if require_generated_question
-                       else goal in presented and presented.endswith(('？', '?')))
-    short_answer = answer.strip().rstrip('。.!！').strip()
-    assented = short_answer in {'好', '好的', '行', '可以', '同意', '确认'} or INTAKE_ASSENT.search(answer)
-    deferred = any(INTAKE_CONFIRMATION_DEFERRED.search(clause)
-                   and not re.match(r'^\s*(?:(?:但|不过|另外|至于)\s*)?(?:实施|正式)?(?:方案|计划|验收细节)',
-                                    clause)
-                   for clause in re.split(r'[，,。；;！!\n]', answer))
-    return actual_question and bool(assented) and not deferred
-
-
 def intake(payload):
     """Route a new request before a workflow checkpoint exists."""
     if not isinstance(payload, dict) or payload.keys() - {'goal', 'confirmation_source', 'task_id', 'decisions', 'decision_groups'}:
@@ -3242,16 +3056,19 @@ def intake(payload):
                'instruction': '仍处于目标确认。用一两句话确认用户想做什么、希望得到什么结果，细节留到后续。'
                               '发送前对照用户原话和已经认可的目标，保留会改变交付的范围、环境、保存位置及权限限制。'
                               '遗漏这类边界时先修正总体目标，再取得对应的新确认问句。'
-                              '只交付已授权的只读查证结果和当前目标确认问题，'
+                              '结合实际问答判断总体目标是否获认可，禁止按词语识别答复。只交付已授权的只读查证结果和当前目标确认问题，'
                               '等待用户答复，禁止使用讨论阶段标题或生成任务树。'}
     if 'confirmation_source' not in payload:
         return waiting
     source = payload['confirmation_source']
-    if (not isinstance(source, dict) or set(source) != {'question', 'answer'}
-            or any(not isinstance(text, str) or not text.strip() for text in source.values())):
+    if (not isinstance(source, dict) or source.keys() - {'question', 'answer', 'confirmed_goal'}
+            or any(not isinstance(source.get(key), str) or not source[key].strip()
+                   for key in ('question', 'answer'))):
         raise ValueError('intake confirmation_source requires the actual question and full user answer')
-    if not intake_confirmed(payload['goal'], source['question'], source['answer']):
+    if source.get('confirmed_goal') != payload['goal']:
         return waiting
+    if source['question'].strip() == source['answer'].strip():
+        raise ValueError('intake requires a separate user answer to the presented question')
     state = {'task_id': payload.get('task_id', payload['goal']), 'goal': payload['goal'],
              'phase': 'analysis', 'status': 'continue',
              'task_intake': {'goal': payload['goal'], 'confirmation_question': source['question'],
@@ -3272,13 +3089,46 @@ def intake(payload):
 REQUIREMENT_COLUMNS = ['你确认的要求', '当前做法或待决问题', '怎么验', '状态']
 
 
-def contains_internal_overview(reply):
-    # Markdown quote prefixes change presentation, not the content of a pasted table or graph.
+def fenced_markdown(lines):
+    blocks, prose = [], []
+    fence = None
+    for line in lines:
+        if fence:
+            if re.fullmatch(r' {0,3}' + fence[0] + '{' + str(len(fence)) + r',}[ \t]*', line):
+                blocks.append((info.strip().lower(), content))
+                fence = None
+            else:
+                content.append(line)
+            continue
+        opener = re.fullmatch(r' {0,3}(`{3,}|~{3,})(.*)', line)
+        if opener:
+            fence, info = opener.groups()
+            content = []
+            prose.append('')
+        else:
+            prose.append(line)
+    return blocks, prose, fence is None
+
+
+def contains_internal_overview(reply, recorded_graph=None):
+    # Compare the known view or its machine structure, never captions or prose.
     text = re.sub(r'(?m)^[ \t]*(?:>[ \t]*)+', '', reply)
-    if any(table_cells(line) == REQUIREMENT_COLUMNS for line in text.splitlines()):
+    blocks, prose, _ = fenced_markdown(text.splitlines())
+    if any(table_cells(line) == REQUIREMENT_COLUMNS for line in prose):
         return True
-    return bool(re.search(r'(?im)^[ \t]*(?:flowchart|graph)\s+(?:TD|TB|LR|RL|BT)\b', text)
-                and any(marker in text for marker in ('当前位置', '讨论取舍', '讨论推进图', '等待收口')))
+    for info, lines in blocks:
+        if info != 'mermaid':
+            continue
+        graph = '\n'.join(line for line in lines if not line.lstrip().startswith('%%')).strip()
+        if recorded_graph and graph == recorded_graph.strip():
+            return True
+        if not re.match(r'^(?:flowchart|graph)\s+(?:TD|TB|LR|RL|BT)\b', graph):
+            continue
+        syntax = re.sub(r'"[^"\n]*"', '', graph)
+        node_ids = set(re.findall(r'(?<![\w-])([A-Za-z][\w-]*)\s*\[', syntax))
+        if {'goal', 'review'} <= node_ids and ('close' in node_ids or {'wait', 'plan'} <= node_ids):
+            return True
+    return False
 
 
 def has_main_edge(graph):
@@ -3293,7 +3143,7 @@ def table_cells(line):
     return [cell.strip() for cell in re.split(r'(?<!\\)\|', line.strip().strip('|'))]
 
 
-def read_discussion_record(record, *, readback=None, decision_ids=()):
+def read_discussion_record(record, *, readback=None, decision_ids=(), saved_checkpoint=None):
     fields = ('project', 'summary', 'turn_id', 'answer')
     if not isinstance(record, dict) or not all(
             isinstance(record.get(k), str) and record[k].strip() for k in fields):
@@ -3309,25 +3159,9 @@ def read_discussion_record(record, *, readback=None, decision_ids=()):
             any(type(value) is not int for value in span) or
             not (1 <= span[0] <= span[1] <= len(lines)) for span in ranges):
         raise ValueError('readback_ranges requires inclusive integer line ranges within the summary')
-    graphs, prose = [], []
-    fence = None
-    for line in lines:
-        if fence:
-            if re.fullmatch(r' {0,3}' + fence[0] + '{' + str(len(fence)) + r',}[ \t]*', line):
-                fence = None
-            elif in_graph:
-                graphs[-1].append(line)
-            continue
-        opener = re.fullmatch(r' {0,3}(`{3,}|~{3,})(.*)', line)
-        if opener:
-            fence, info = opener.groups()
-            in_graph = info.strip().lower() == 'mermaid'
-            if in_graph:
-                graphs.append([])
-            prose.append('')
-        else:
-            prose.append(line)
-    if fence or len(graphs) != 1:
+    blocks, prose, complete = fenced_markdown(lines)
+    graphs = [content for info, content in blocks if info == 'mermaid']
+    if not complete or len(graphs) != 1:
         raise ValueError('summary requires one complete Mermaid discussion tree')
     graph = '\n'.join(line for line in graphs[0] if not line.lstrip().startswith('%%')).strip()
     if (not re.match(r'^flowchart\s+TD\s*$', graph.split('\n')[0]) or not has_main_edge(graph)
@@ -3363,6 +3197,12 @@ def read_discussion_record(record, *, readback=None, decision_ids=()):
     if readback is not None:
         readback.extend({'start': start, 'end': end, 'text': '\n'.join(lines[start - 1:end])}
                         for start, end in ranges)
+    if saved_checkpoint is not None:
+        from discussion_record import checked_sources, materialize, parse_record
+        canonical = parse_record('\n'.join(lines))
+        if canonical is not None:
+            original_sources = checked_sources(root, canonical['sources'], path)
+            saved_checkpoint.update(materialize(canonical, original_sources))
     return graph
 
 
@@ -3408,7 +3248,7 @@ def check_archived_branches(graph, history):
                 raise ValueError('an unrelated branch must remain disconnected from the main path')
 
 
-def check_final_record(record, history=(), *, readback=None, decision_ids=()):
+def check_final_record(record, history=(), *, readback=None, decision_ids=(), saved_checkpoint=None):
     if isinstance(record, dict) and 'read_only_source' in record and 'readback_ranges' in record:
         raise ValueError('readback_ranges requires a disk-backed discussion record')
     if isinstance(record, dict) and set(record) == {'read_only_source'}:
@@ -3416,7 +3256,8 @@ def check_final_record(record, history=(), *, readback=None, decision_ids=()):
         if isinstance(source, str) and source.strip():
             return
         raise ValueError('read_only_source requires the actual restriction or missing write permission')
-    graph = read_discussion_record(record, readback=readback, decision_ids=decision_ids)
+    graph = read_discussion_record(record, readback=readback, decision_ids=decision_ids,
+                                   saved_checkpoint=saved_checkpoint)
     check_archived_branches(graph, history)
     return graph
 
@@ -3524,9 +3365,13 @@ def main():
             if not errors:
                 recorded_graph = None
                 if state.get('phase') == 'discussion':
-                    recorded_graph = check_final_record(payload.get('discussion_record'), state.get('branch_history', []),
-                                                        readback=discussion_readback,
-                                                        decision_ids=[item['id'] for item in state.get('decisions', [])])
+                    saved_checkpoint = {}
+                    recorded_graph = check_final_record(
+                        payload.get('discussion_record'), state.get('branch_history', []),
+                        readback=discussion_readback, decision_ids=[item['id'] for item in state.get('decisions', [])],
+                        saved_checkpoint=saved_checkpoint)
+                    if saved_checkpoint and saved_checkpoint != state:
+                        errors.extend(validate_transition(saved_checkpoint, state))
                 errors.extend(validate_discussion_final(state, draft_reply, discussion_handoff, recorded_graph,
                                                        previous=previous))
             errors.extend(validate_plan_final(state, draft_reply, payload, routed))
