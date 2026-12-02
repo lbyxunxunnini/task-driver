@@ -1,6 +1,7 @@
 """Regression of the weekly-report discussion and its record failure modes."""
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -92,14 +93,15 @@ flowchart TD
             ('B5a', '文件名称', '文件叫什么？'),
         ]
         initial = dict(goal='整理报告导出方案', confirmation_source={
-                           'question': '我理解你的目标是「整理报告导出方案」，对吗？', 'answer': '对。'},
+                           'question': '我理解你的目标是「整理报告导出方案」，对吗？', 'answer': '对。',
+                           'confirmed_goal': '整理报告导出方案'},
                        decision_groups=[dict(id='B4', source='沿用 PDF？ 保留几天？', items=['B4a', 'B4b']),
                                         dict(id='B5', source='文件叫什么？', items=['B5a'])],
                        decisions=[dict(id=ident, subject=subject, status='pending', question=question,
                                        group_quote=question) for ident, subject, question in questions])
         with self.assertRaisesRegex(ValueError, 'initialize requires the confirmed goal'):
             record.initialize(summary, {**initial, 'confirmation_source': {
-                **initial['confirmation_source'], 'answer': '先查完，我再跟你确认。'}})
+                **initial['confirmation_source'], 'answer': '先查完，我再跟你确认。', 'confirmed_goal': None}})
         self.assertFalse(summary.exists())
         with self.assertRaisesRegex(ValueError, 'complete source'):
             record.initialize(summary, {**initial, 'decision_groups': [
@@ -133,6 +135,31 @@ flowchart TD
         basis['source'] = '用户原问题：保留几天？'
         self.assertTrue(record.finalize(self.root, summary, review)['ok'])
 
+        saved = record.parse_record(summary.read_text())['state']
+        incorrect = {
+            **saved,
+            'decisions': [row for row in saved['decisions'] if row['id'] != 'B4b'],
+            'decision_groups': [
+                dict(saved['decision_groups'][0], source='沿用 PDF？', items=['B4a']),
+                saved['decision_groups'][1],
+            ],
+        }
+        draft = '请确定导出文件的名称。'
+        payload = {
+            'previous': incorrect, 'state': incorrect, 'draft_reply': draft,
+            'discussion_record': {
+                'project': str(self.root), 'summary': str(summary),
+                'turn_id': '用户第3条', 'answer': '请核实格式，然后继续',
+            },
+            'discussion_handoff': {'kind': 'decision', 'decision_id': 'B5a',
+                                   'semantic_review': dict(semantic, reviewed_reply_sha256=record.digest(draft))},
+        }
+        script = Path(record.__file__).with_name('workflow_control.py')
+        checked = subprocess.run([sys.executable, str(script), 'final', '--state', '-'],
+                                 input=json.dumps(payload), text=True, capture_output=True, check=False)
+        self.assertEqual(1, checked.returncode, checked.stdout)
+        self.assertIn('retain the original decision group item: B4b', json.loads(checked.stdout)['errors'])
+
     def test_discussion_record_clears_resolved_wait_without_resuming_a_pause(self):
         previous = dict(task_intake={'goal': '导出报告', 'confirmation_source': '已确认'},
                         phase='discussion', status='wait_user', wait_decision_id='D1',
@@ -152,6 +179,36 @@ flowchart TD
         (self.root / 'user.txt').write_text('允许上传并发送')
         with self.assertRaisesRegex(ValueError, 'source changed'):
             record.finalize(self.root, self.summary, self.review(preview))
+
+    def test_appended_source_keeps_old_ranges_and_allows_the_new_message(self):
+        preview = self.prepare()
+        source_path = self.root / 'user.txt'
+        original = source_path.read_bytes()
+        appended = original + '后续消息：只继续原讨论。\n'.encode()
+        source_path.write_bytes(appended)
+        self.assertTrue(record.finalize(self.root, self.summary, self.review(preview))['ok'])
+        request = {
+            **self.request,
+            'expected_summary_sha256': preview['record_sha256'],
+            'sources': [{'id': 'next', 'path': 'user.txt', 'sha256': record.digest(appended)}],
+            'turn': {'id': '用户第6条', 'source_id': 'next', 'start': 2, 'end': 2},
+            'patch': {},
+        }
+        updated = record.prepare(self.root, self.summary, request)
+        self.assertIn('后续消息', updated['summary_readback'])
+        self.assertEqual(original, record.source_snapshot(appended, record.digest(original)))
+        self.assertIsNone(record.source_snapshot(b'replaced\n' + appended[len(original):], record.digest(original)))
+
+    def test_appended_lf_preserves_an_original_source_ending_in_cr(self):
+        source_path = self.root / 'user.txt'
+        original = source_path.read_bytes().rstrip(b'\r\n') + b'\r'
+        source_path.write_bytes(original)
+        self.request['sources'][0]['sha256'] = record.digest(original)
+        preview = self.prepare()
+
+        source_path.write_bytes(original + '\n后续消息。\r\n'.encode())
+
+        self.assertTrue(record.finalize(self.root, self.summary, self.review(preview))['ok'])
 
     def test_wrong_source_range_does_not_write(self):
         self.request['patch']['decisions'][0]['source_ref'] = dict(self.ref, end=20)

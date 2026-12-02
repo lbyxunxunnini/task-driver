@@ -70,6 +70,29 @@ def parse_record(text):
     return record
 
 
+def source_snapshot(data, expected):
+    """Recover a registered byte snapshot when its source has only gained whole lines."""
+    if digest(data) == expected:
+        return data
+    partial = hashlib.sha256()
+    offset = 0
+    for line in data.splitlines(keepends=True):
+        body = line.rstrip(b'\r\n')
+        if body == line:
+            break
+        partial.update(body)
+        offset += len(body)
+        if partial.hexdigest() == expected:
+            return data[:offset]
+        # An existing final CR can become the first byte of a CRLF after appending.
+        for ending_index in range(len(body), len(line)):
+            partial.update(line[ending_index:ending_index + 1])
+            offset += 1
+            if partial.hexdigest() == expected:
+                return data[:offset]
+    return None
+
+
 def checked_sources(project, sources, summary):
     if not isinstance(sources, list):
         raise ValueError('sources must be a list of original file references')
@@ -83,10 +106,10 @@ def checked_sources(project, sources, summary):
         path = local_path(project, source['path'])
         if path == summary or not path.is_file():
             raise ValueError('source must be an original file, not the generated summary')
-        data = path.read_bytes()
-        if digest(data) != source['sha256']:
+        snapshot = source_snapshot(path.read_bytes(), source['sha256'])
+        if snapshot is None:
             raise ValueError('original source changed: ' + ident)
-        result[ident] = data.decode('utf-8').splitlines()
+        result[ident] = snapshot.decode('utf-8').splitlines()
     return result
 
 

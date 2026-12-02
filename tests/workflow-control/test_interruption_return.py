@@ -4,7 +4,10 @@ import subprocess
 import sys
 import unittest
 
-from test_workflow_control import READ_ONLY_RECORD, SCRIPT, controller, handoff, interruption, state
+from test_workflow_control import (
+    READ_ONLY_RECORD, SCRIPT, bind_review, controller, discussion_errors,
+    final_payload, handoff, interruption, state,
+)
 
 
 class InterruptionReturnTests(unittest.TestCase):
@@ -57,10 +60,15 @@ class InterruptionReturnTests(unittest.TestCase):
                 self.assertNotIn('助手第18条', question)
                 for empty in [question, '**任务驱动 · 讨论阶段**\n\n' + question]:
                     self.assertTrue(controller.validate_discussion_final(snapshot, empty, None))
-                self.assertEqual([], controller.validate_discussion_final(snapshot, result + '\n' + question, None))
+                reviewed = {'kind': 'return_to_main', 'semantic_review': {
+                    'target': 'return_to_main', 'reviewer': 'main', 'status': 'pass', 'source': '测试回查结果和续接点',
+                    'checks': {'result_delivered': True, 'target_is_current': True,
+                               'single_question': True, 'no_trailing_content': True},
+                }}
+                self.assertEqual([], discussion_errors(snapshot, result + '\n' + question, reviewed))
 
-    def test_resume_uses_saved_question_or_next_action(self):
-        for point, expected in [(dict(self.frame['resume_point'], wait_evidence='导出 PDF 吗？'), '导出 PDF 吗'),
+    def test_resume_uses_the_saved_next_action(self):
+        for point, expected in [(dict(self.frame['resume_point'], wait_evidence='导出 PDF 吗？'), '选择导出格式'),
                                 ({'phase': 'discussion', 'status': 'continue', 'next_action': '讨论范围',
                                   'wait_evidence': None}, '讨论范围')]:
             with self.subTest(point=point):
@@ -185,7 +193,7 @@ class InterruptionReturnTests(unittest.TestCase):
         def cli(mode, previous, current, **fields):
             payload = dict(previous=previous, state=current, **fields)
             result = subprocess.run([sys.executable, str(SCRIPT), mode, '--state', '-'],
-                                    input=json.dumps(payload), capture_output=True, text=True)
+                                    input=json.dumps(final_payload(payload)), capture_output=True, text=True)
             return json.loads(result.stdout)
 
         refused = dict(self.frame, return_answer='no', return_answer_source='用户第19条：先别回原题')
@@ -263,7 +271,9 @@ class InterruptionReturnTests(unittest.TestCase):
                 self.assertFalse(cli('check', waiting, dict(paused, next_action='执行原计划'))['ok'])
                 paused_archive = dict(paused, interruptions=[], branch_history=history)
                 self.assertEqual('paused', cli('next', paused, paused_archive)['action'])
-                ack = dict(final, draft_reply='原任务已暂停。', discussion_handoff=handoff('waived'))
+                review = handoff('waived')
+                review['semantic_review']['checks']['no_duplicate_interruption_result'] = True
+                ack = final_payload(dict(final, draft_reply='原任务已暂停。', discussion_handoff=review))
                 self.assertTrue(cli('final', paused, paused_archive, **ack)['ok'])
                 repeated = dict(ack, draft_reply=evidence)
                 self.assertFalse(cli('final', paused, paused_archive, **repeated)['ok'])
@@ -286,6 +296,7 @@ class InterruptionReturnTests(unittest.TestCase):
         translated = self.snapshot(dict(refused, status='complete', result_evidence=translation))
         waived = handoff('waived')
         waived['semantic_review']['checks']['result_delivered'] = True
+        waived['semantic_review'] = bind_review(translation, waived['semantic_review'])
         self.assertTrue(cli('final', self.snapshot(refused), translated, discussion_record=READ_ONLY_RECORD,
                             discussion_handoff=waived, draft_reply=translation)['ok'])
         self.assertFalse(cli('final', self.snapshot(refused), translated, discussion_record=READ_ONLY_RECORD,
@@ -312,7 +323,7 @@ class InterruptionReturnTests(unittest.TestCase):
                     payload = {'previous': old, 'state': new, 'discussion_record': READ_ONLY_RECORD,
                                'draft_reply': '17×19 等于 323。', 'discussion_handoff': waived}
                     result = subprocess.run([sys.executable, str(SCRIPT), 'final', '--state', '-'],
-                                            input=json.dumps(payload), capture_output=True, text=True)
+                                            input=json.dumps(final_payload(payload)), capture_output=True, text=True)
                     self.assertTrue(json.loads(result.stdout)['ok'], result.stdout)
                     self.assertTrue(controller.validate_discussion_final(
                         new, '17×19 等于 323。是否回到原任务？', waived, previous=old))
