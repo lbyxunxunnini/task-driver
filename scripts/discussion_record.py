@@ -26,6 +26,8 @@ GRAPH = re.compile(r'```mermaid\n(.*?)\n```', re.S)
 TABLE = re.compile(r'^\| 你确认的要求 \| 当前做法或待决问题 \| 怎么验 \| 状态 \|\n(?:\|[^\n]*\|\n?)+', re.M)
 RESOLVED = {'decided', 'delegated', 'excluded'}
 REQUIREMENT_SOURCES = ('source_ref', 'constraint_source_ref', 'detail_source_ref')
+REPORT_FIELDS = {'discussion_report_source', 'discussion_report_delivery_source',
+                 'discussion_report_result', 'discussion_report_dependency_id', 'discussion_report_delivery_sha256'}
 CLOSURE = '是否结束讨论并开始展示正式计划和验收目标？'
 
 
@@ -194,12 +196,23 @@ def merge_patch(previous, patch):
     initialized = 'task_intake' in previous
     forbidden = {'task_id', 'task_intake', 'phase', 'gates', 'plan', 'goals', 'execution_begun',
                  'execution_receipt', 'branch_history', 'interruptions', 'discussion_closed',
-                 'wait_evidence', 'discussion_closure_question_source'}
+                 'wait_evidence', 'discussion_closure_question_source', 'discussion_report_delivery_history'}
     for key, value in patch.items():
         entering_discussion = (key == 'phase' and initialized and previous.get('phase') == 'analysis'
                                and value == 'discussion')
         if key in forbidden and value != state.get(key) and not entering_discussion:
             raise ValueError('discussion renderer cannot change this boundary: ' + key)
+        report_field = key.removesuffix('_ref')
+        if report_field in REPORT_FIELDS:
+            if value is None:
+                state.pop(report_field, None)
+                if report_field.endswith('_source'):
+                    state.pop(report_field + '_ref', None)
+                continue
+            if key.endswith('_source'):
+                state.pop(key + '_ref', None)
+            elif key.endswith('_source_ref'):
+                state.pop(report_field, None)
         if not initialized and key.endswith('_source') and value != state.get(key):
             raise ValueError('use an original *_source_ref rather than free text: ' + key)
         if key not in ('decisions', 'confirmed_requirements'):
@@ -264,10 +277,10 @@ def merge_patch(previous, patch):
     return state
 
 
-def route_record(state, decision_id=None, *, previous_id=None, legacy_order=False):
+def route_record(state, decision_id=None, *, previous_id=None, legacy_order=False, historical_view=False):
     if state.get('phase') != 'discussion' or state.get('interruptions'):
         raise ValueError('use the existing workflow for other phases or active interruptions; record not modified')
-    routed = workflow.route(state)
+    routed = workflow.route(state, historical_view=historical_view)
     if routed.get('errors'):
         raise ValueError(json.dumps(routed, ensure_ascii=False))
     action = routed.get('action')
@@ -275,10 +288,13 @@ def route_record(state, decision_id=None, *, previous_id=None, legacy_order=Fals
         return 'plan_transition', None, routed
     if action == 'paused':
         return 'waived', None, routed
+    if action == 'discussion_report':
+        return 'discussion_report', None, routed
     pending = [row for row in state.get('decisions', [])
                if row.get('status') == 'pending' and row.get('blocks_plan', True) is not False]
-    if pending and action in ('resolve_pending', 'continue_discussion', 'wait_user'):
-        if legacy_order:
+    reporting = workflow.current_discussion_report(state)
+    if (pending or reporting) and action in ('resolve_pending', 'continue_discussion', 'wait_user'):
+        if legacy_order and not reporting:
             return 'decision', pending[0]['id'], routed
         eligible = [row['id'] for row in workflow.ready_discussion_questions(state)]
         if routed.get('decision_id'):
@@ -299,7 +315,12 @@ def route_record(state, decision_id=None, *, previous_id=None, legacy_order=Fals
 def saved_route(record, state):
     if 'task_intake' in state and state['phase'] == 'analysis':
         return 'intake', None, workflow.route(state)
-    return route_record(state, record.get('decision_id'), legacy_order=record.get('view_version', 1) == 1)
+    view_state = state
+    if state.get('discussion_report_delivery_source') and 'discussion_report_delivery_sha256' not in state:
+        # Reproduce the old saved view; prepare and finalize still check the actual state.
+        view_state = dict(state, discussion_report_delivery_sha256=workflow.discussion_report_hash(state))
+    return route_record(view_state, record.get('decision_id'), legacy_order=record.get('view_version', 1) == 1,
+                        historical_view=True)
 
 
 def rows_for(state):
@@ -362,7 +383,7 @@ def generate_graph(template, state, kind, decision_id, *, legacy_view=False, dep
                 raise ValueError('unknown decision dependency: ' + dependency)
             caption = (dependency_labels or {}).get(ident, {}).get(dependency, '')
             graph += '\n ' + dependency + ' -->' + caption + ' ' + ident
-    if kind == 'intake':
+    if kind in ('intake', 'discussion_report'):
         label = ('调查事实和待决事项' if state['phase'] == 'analysis' else state['next_action'])
         graph += '\n goal --> intake_analysis["当前位置：' + workflow.mermaid_text(label) + '"]'
     elif kind != 'decision':
@@ -427,6 +448,8 @@ def draft_for(record, state, kind, decision_id, rendered):
     elif kind == 'decision':
         row = next(item for item in state['decisions'] if item['id'] == decision_id)
         parts.append(row['question'])
+    elif kind == 'discussion_report':
+        parts.append(state['discussion_report_result'])
     elif not introduction:
         raise ValueError('paused response requires a scoped explanation')
     return '\n\n'.join(parts)
@@ -462,6 +485,8 @@ def render(record, state, kind, decision_id, sources):
             current = f"当前待决事项：{decision_id} {row['question']}"
         elif kind == 'intake':
             current = '当前动作：核对目标相关事实和待决事项'
+        elif kind == 'discussion_report':
+            current = '当前动作：' + state['next_action']
         elif kind == 'plan_transition':
             current = '当前动作：准备询问是否结束讨论并展示计划与验收目标'
         else:
@@ -793,16 +818,23 @@ def prepare(project, summary, request):
                                                    migrating=migrating)
     retain_replaced_decisions(record, previous_raw, corrections)
     state = materialize(record, sources)
+    delivery_history = workflow.discussion_report_delivery_history(previous, state)
+    if delivery_history:
+        record['state']['discussion_report_delivery_history'] = delivery_history
+        state['discussion_report_delivery_history'] = delivery_history
     if (previous['phase'] == 'analysis' and state['phase'] == 'discussion'
             and (state.get('analysis_complete') is not True or not state.get('analysis_evidence'))):
         raise ValueError('entering discussion requires completed analysis and its evidence')
-    verified_resume = verify_resume(record, previous_raw, previous_turn, request.get('patch', {}),
-                                    source_paths, sources)
+    verified_resume = workflow.corrects_discussion_pause(previous, state) or verify_resume(
+        record, previous_raw, previous_turn, request.get('patch', {}), source_paths, sources)
     issues = workflow.validate(state) + workflow.validate_transition(
         previous, state, verified_corrections=corrections, verified_resume=verified_resume,
         verified_verifications=verified_checks)
     if issues:
         raise ValueError(json.dumps(issues, ensure_ascii=False))
+    routed = workflow.route(state)
+    if routed['action'] == 'check_coverage':
+        return {'ok': True, 'saved': False, **routed, 'instruction': workflow.GUIDANCE['check_coverage']}
     previous_id = record.get('decision_id') if state['next_action'] == previous.get('next_action') else None
     kind, target, routed = route_record(state, request.get('decision_id'), previous_id=previous_id)
     record['view_version'] = 2
@@ -831,7 +863,9 @@ def prepare(project, summary, request):
         readback = 'full'
         summary_readback = saved_text.split(START, 1)[0].rstrip()
     return {'ok': True, 'action': routed['action'], 'kind': kind, 'decision_id': target,
+            **({'discussion_report_sha256': routed['discussion_report_sha256']} if kind == 'discussion_report' else {}),
             'record_sha256': digest(saved), 'draft_sha256': digest(draft), 'draft_reply': draft,
+            'review_context_sha256': workflow.discussion_review_context(state),
             'summary_readback': summary_readback, 'readback': readback,
             'review_required': True, 'note': 'Source bytes matched; origin/meaning still require review. No delivery recorded.'}
 
@@ -846,7 +880,7 @@ def finalize(project, summary, review_input):
         raise ValueError('prepare a canonical record first')
     sources = checked_sources(project, record['sources'], summary)
     state = materialize(record, sources)
-    kind, target, _ = saved_route(record, state)
+    kind, target, routed = saved_route(record, state)
     if record.get('view_version', 1) == 1 and kind == 'decision':
         try:
             route_record(state, decision_id=target)
@@ -920,6 +954,8 @@ def finalize(project, summary, review_input):
         if summary.read_bytes() != data:
             raise ValueError('record changed during final review; prepare and review again')
         result.update(draft_reply=draft, record_sha256=digest(data), delivery_recorded=False)
+        if kind == 'discussion_report':
+            result['discussion_report_sha256'] = routed['discussion_report_sha256']
     return result
 
 

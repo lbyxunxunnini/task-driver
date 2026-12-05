@@ -69,10 +69,10 @@ class DiscussionRecordIOTests(unittest.TestCase):
 
         with ThreadPoolExecutor(2) as pool, patch.object(record.os, 'replace', delay_first_replace), \
                 patch.object(record.os, 'fsync', note_second_writer_ready):
-            winner = pool.submit(record.prepare, case.root, case.summary, first)
+            winner = pool.submit(fixtures.prepare_reviewed, case.root, case.summary, first)
             try:
                 self.assertTrue(reached_replace.wait(5))
-                loser = pool.submit(record.prepare, case.root, case.summary, second)
+                loser = pool.submit(fixtures.prepare_reviewed, case.root, case.summary, second)
                 self.assertTrue(both_files_ready.wait(5))
             finally:
                 release.set()

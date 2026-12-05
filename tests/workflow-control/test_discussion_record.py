@@ -10,6 +10,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 import discussion_record as record
 
 
+def prepare_reviewed(root, summary, request):
+    preview = record.prepare(root, summary, request)
+    if preview.get('action') == 'check_coverage':
+        request = dict(request, patch=dict(request['patch'], discussion_coverage={
+            'scope_sha256': preview['coverage_scope_sha256'],
+            'source': request['turn']['id'],
+            'findings': '测试中逐项比对了当前要求、来源、做法和验法',
+        }))
+        return record.prepare(root, summary, request)
+    return preview
+
+
 class DiscussionRecordTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -52,7 +64,7 @@ flowchart TD
                                      implementation='输出本地 PDF', verification='打开文件核对格式')]))
 
     def prepare(self):
-        return record.prepare(self.root, self.summary, self.request)
+        return prepare_reviewed(self.root, self.summary, self.request)
 
     def review(self, preview):
         return dict(record_sha256=preview['record_sha256'], draft_sha256=preview['draft_sha256'],
@@ -84,6 +96,85 @@ flowchart TD
         self.assertIn('来源与已决定事项：只处理本地文件，不上传也不发送。', text)
         self.assertEqual(data['state']['decisions'][0]['subject'], '周报交付格式')
         self.assertIn('PDF', result['draft_reply'])
+
+    def test_stage_report_uses_default_record_entry_and_clears_old_delivery(self):
+        summary = self.root / 'new.md'
+        initial = record.initialize(summary, {
+            'goal': '核对归档流程',
+            'confirmation_source': {
+                'question': '你的目标是核对归档流程，对吗？', 'answer': '对。', 'confirmed_goal': '核对归档流程',
+            },
+            'decisions': [{'id': 'D1', 'subject': '保存期限', 'status': 'pending', 'question': '保留几个月？'}],
+        })
+        result_text = '旧档案按月归档。'
+        request = {
+            'expected_summary_sha256': initial['record_sha256'],
+            'turn': {'id': '用户第3条', 'answer': '先交归档梳理，暂缓正式计划。'},
+            'patch': {
+                'phase': 'discussion', 'analysis_complete': True, 'analysis_evidence': '已核对归档规则',
+                'next_action': '交付归档梳理', 'discussion_report_source': '用户第3条：先交归档梳理',
+                'discussion_report_result': result_text,
+            },
+        }
+        preview = record.prepare(self.root, summary, request)
+        self.assertEqual('discussion_report', preview['kind'])
+        self.assertIn('当前动作：交付归档梳理', preview['summary_readback'])
+        self.assertIn('D1', preview['summary_readback'])
+        self.assertTrue(preview['draft_reply'].endswith(result_text))
+        review = {
+            'record_sha256': preview['record_sha256'], 'draft_sha256': preview['draft_sha256'],
+            'semantic_review': {
+                'reviewer': 'main', 'status': 'pass', 'target': 'discussion_report', 'source': '已核对报告和用户要求',
+                'checks': dict.fromkeys(('result_delivered', 'stage_limit_preserved', 'no_available_work',
+                                         'no_user_question') + record.workflow.GENERATED_RECORD_REVIEW_CHECKS, True),
+            },
+        }
+        final = record.finalize(self.root, summary, review)
+        self.assertTrue(final['ok'], final)
+        self.assertFalse(final['delivery_recorded'])
+        self.assertEqual(preview['discussion_report_sha256'], final['discussion_report_sha256'])
+
+        after_send = record.prepare(self.root, summary, {
+            'expected_summary_sha256': final['record_sha256'],
+            'turn': {'id': '用户第5条', 'answer': '收到，继续讨论保存期限。'},
+            'patch': {
+                'next_action': '讨论保存期限', 'discussion_report_delivery_source': '助手第4条：已发归档梳理',
+                'discussion_report_delivery_sha256': final['discussion_report_sha256'],
+            },
+        })
+        self.assertEqual('D1', after_send['decision_id'])
+
+        saved = summary.read_text(encoding='utf-8')
+        current_record = record.parse_record(saved)
+        current_record['state'].pop('discussion_report_delivery_sha256')
+        legacy = record.BLOCK.sub(
+            lambda _: record.START + '\n```json\n' + json.dumps(current_record, ensure_ascii=False, indent=2)
+            + '\n```\n' + record.END, saved, count=1,
+        )
+        summary.write_text(legacy, encoding='utf-8')
+        second_report = record.prepare(self.root, summary, {
+            'expected_summary_sha256': record.digest(legacy),
+            'turn': {'id': '用户第6条', 'answer': '先交权限梳理，暂缓正式计划。'},
+            'patch': {
+                'next_action': '交付权限梳理', 'discussion_report_source': '用户第6条：先交权限梳理',
+                'discussion_report_result': '成员可查看，管理员可归档。', 'discussion_report_delivery_source': None,
+                'discussion_report_delivery_sha256': None,
+            },
+        })
+        self.assertEqual('discussion_report', second_report['kind'])
+        self.assertNotEqual(final['discussion_report_sha256'], second_report['discussion_report_sha256'])
+        self.assertTrue(second_report['draft_reply'].endswith('成员可查看，管理员可归档。'))
+        stale_delivery = {
+            'expected_summary_sha256': second_report['record_sha256'],
+            'turn': {'id': '用户第7条', 'answer': '权限梳理还没收到。'},
+            'patch': {
+                'discussion_report_delivery_source': '助手第4条：已发归档梳理',
+                'discussion_report_delivery_sha256': second_report['discussion_report_sha256'],
+            },
+        }
+        with self.assertRaisesRegex(ValueError, 'a delivery source already belongs to a different discussion report'):
+            record.prepare(self.root, summary, stale_delivery)
+        self.assertEqual(second_report['record_sha256'], record.digest(summary.read_bytes()))
 
     def test_confirmed_intake_creates_one_tree_and_continues_from_first_unresolved_group(self):
         summary = self.root / '.task-driver' / 'new.md'
@@ -194,7 +285,7 @@ flowchart TD
             'turn': {'id': '用户第6条', 'source_id': 'next', 'start': 2, 'end': 2},
             'patch': {},
         }
-        updated = record.prepare(self.root, self.summary, request)
+        updated = prepare_reviewed(self.root, self.summary, request)
         self.assertIn('后续消息', updated['summary_readback'])
         self.assertEqual(original, record.source_snapshot(appended, record.digest(original)))
         self.assertIsNone(record.source_snapshot(b'replaced\n' + appended[len(original):], record.digest(original)))
@@ -706,6 +797,7 @@ flowchart TD
         with self.assertRaisesRegex(ValueError, 'new discussion pause must cite the actual current user message'):
             self.prepare()
         self.request['patch']['discussion_question_waiver_source_ref'] = ref
+        self.request['patch']['discussion_pause_scope'] = 'discussion'
         self.request['introduction'] = '已暂停。'
         paused = self.prepare()
         self.assertEqual('waived', paused['kind'])
@@ -736,7 +828,8 @@ flowchart TD
 
         def message(turn_id, line, *, pause=False, source='chat'):
             ref = dict(source_id=source, start=line, end=line)
-            patch = (dict(status='paused', wait_reason='用户暂停', discussion_question_waiver_source_ref=ref)
+            patch = (dict(status='paused', wait_reason='用户暂停', discussion_question_waiver_source_ref=ref,
+                          discussion_pause_scope='discussion')
                      if pause else dict(status='continue', resume_source_ref=ref))
             self.request = dict(expected_summary_sha256=preview['record_sha256'],
                                 sources=[dict(id=source, path='chat.txt', sha256=record.digest(transcript))],

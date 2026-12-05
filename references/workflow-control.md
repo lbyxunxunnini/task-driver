@@ -51,13 +51,13 @@ python3 /absolute/path/task-driver/scripts/discussion_record.py finalize --proje
 
 首次迁移必须补齐旧摘要中不在旧状态文件里的历史限制、有效决定和未决事项；已有已定记录也需补齐原始 `source_ref`。不能只录本轮答复。决定按 `id` 合并，旧事项的 `subject` 不能更换；旧问题的答案只能解决该问题，本轮新增的独立要求须另建编号，不能保持 subject 不变却把新要求并入其 value。新事项必须填写 `subject`。`confirmed_requirements` 同样按 ID 合并，但其确定性做法还需 `constraint_source_ref` 指向唯一限定做法的原约束。其他 `*_source` 字段用同名 `*_source_ref` 引用，禁止重复手写来源字符串。模型提出的做法明确记为未执行方案，不能当作用户授权。
 
-登记问题依赖时用 `depends_on` 引用前置决定或已确认要求的编号。由阻塞问题向前查找尚未回答的必要前提，独立的非阻塞事项可延期。只有一项可答时自动选择，有多项时主控依本轮优先级在请求顶层填 `decision_id`。下一动作未变且原问题仍可答时，沿用已选编号。依赖未解决的项不可选，循环依赖导致没有可答项时先核对依赖。明确暂停时填 `status:paused` 和 `wait_reason`。有原始文件时，暂停填 `discussion_question_waiver_source_ref`，恢复填 `resume_source_ref` 并将状态改回 `continue`。只有对话文本且使用 `turn.answer` 的新建记录，分别填 `discussion_question_waiver_source` 或 `resume_source`，内容直接取本轮实际 `turn.answer`。两个不同消息都可以只说“继续”。生成器按实际消息 ID、原文件和行范围核对新旧，共用对话文件时按消息行序核对，随后撤下上次暂停的免问依据。同一条消息换摘录、换来源别名仍只能用于一次恢复。
+登记问题依赖时用 `depends_on` 引用前置决定或已确认要求的编号。由阻塞问题向前查找尚未回答的必要前提，独立的非阻塞事项可延期。只有一项可答时自动选择，有多项时主控依本轮优先级在请求顶层填 `decision_id`。下一动作未变且原问题仍可答时，沿用已选编号。依赖未解决的项不可选，循环依赖导致没有可答项时先核对依赖。明确暂停讨论时填写 `status:paused`、`discussion_pause_scope:discussion` 和 `wait_reason`。暂缓出计划时沿用讨论状态。有原始文件时，暂停填 `discussion_question_waiver_source_ref`，恢复填 `resume_source_ref` 并将状态改回 `continue`。只有对话文本且使用 `turn.answer` 的新建记录，分别填 `discussion_question_waiver_source` 或 `resume_source`，内容直接取本轮实际 `turn.answer`。两个不同消息都可以只说“继续”。生成器按实际消息 ID、原文件和行范围核对新旧，共用对话文件时按消息行序核对，随后撤下上次暂停的免问依据。同一条消息换摘录、换来源别名仍只能用于一次恢复。
 
 同一条实际消息的归纳写错时，可以在请求顶层附 `"interpretation_corrections":[{"id":"原编号","reason":"具体误读及修正依据"}]`，同时提交对应 patch。该决定的冻结 `source_ref` 必须指向本轮同一来源文件、位于本轮消息行范围内，并保留原 subject/status。纠错限于尚未进入计划或执行的同一消息重试，原摘要保留前后值和理由。用户后来实际修订决定或已确认要求时，引用变更依据更新对应字段，摘要会记录被替换的内容和来源。修改已确认要求的现有验法时，可在该项用 `detail_source_ref` 引用新的验收指令、规则或可核查材料，保留原要求与做法的引用。如果新的 `source_ref` 或 `constraint_source_ref` 已包含变更依据，无需重复填写。须对照新引用核实验法变更的含义与权限；换字段引用旧行、改写待发草稿都不能提供新依据。首次迁移时，给既有要求和做法补绑旧文件仅补齐出处。确有新验收材料时可在同轮修订。首次拟订的验法随完整草稿复核。须撤回整项且现有生成入口无法表达时，按[已有记录的人工续接](state-recovery.md#单一记录与生成视图)保存撤回依据。
 
 `prepare` 检查旧新状态、原来源及实际路由，保留旧编号、流程节点和历史，只更新原摘要。返回的 `readback` 表示实际范围。增量的 `summary_readback` 来自保存后读回的摘要，包括本轮消息与答复、当前待问、变化的图节点或连线、变化或受影响的表行，以及变化的其他字段和来源。遇到迁移、暂停、恢复、收口或请求完整视图，脚本返回 `full`。
 
-用 `summary_readback` 和已核对的来源审核完整 `draft_reply`，确认旧要求、原话限定及取舍均正确。证据足够时直接使用返回片段和 `record_sha256`、`draft_sha256`，禁止重读同一摘要或重算同一哈希。缺少依据时按引用定向回查。失败须按实际原因修正同一请求，不能换案例、造原话或强行修改生成图表。当前生成路径只处理正常待决、收口和有明确依据的暂停；其他动作返回错误且不写入。
+用 `summary_readback` 和已核对的来源审核完整 `draft_reply`，确认旧要求、原话限定及取舍均正确。证据足够时直接使用返回片段和 `record_sha256`、`draft_sha256`，禁止重读同一摘要或重算同一哈希。缺少依据时按引用定向回查。失败须按实际原因修正同一请求，不能换案例、造原话或强行修改生成图表。当前生成路径处理正常待决、阶段结果、收口和明确暂停。复盘缺失时返回 `check_coverage`、`coverage_scope_sha256` 和 `saved:false`，先完成查证和复盘，再以相同摘要版本重试。其他动作转相同手工入口，保留原记录。
 
 当前动作、待决问题及图表统一从受控记录生成。迁移前摘要的其余文字保存在「迁移时的历史记录」，其中原有状态栏与决策表代表迁移时点。已有旧版受控摘要先核对原视图，再由下一次 `prepare` 刷新成当前格式，复核新草稿后继续。
 
@@ -79,7 +79,7 @@ python3 /absolute/path/task-driver/scripts/discussion_record.py finalize --proje
 
 ### 目标确认前的查证边界
 
-明确获准先查时，先确定哪项未知会改变总体目标、交付对象或使用边界。每次读取前先核对工具实参，只读解决该问题所需的字段、行范围或少量样本，并遵守用户给的上限。例如只准看表头和几个样例时，使用有限行读取或只消耗指定行数的迭代器。读取工具没有范围参数时，改用支持有界读取的工具；当前工具都无法做到时，说明缺口。禁止整份载入后只展示前几行，也禁止用计数、分组、连接、比对或汇总扫描全量来代替取样。样本无法证明全量覆盖、总数或一致性时，说明已知范围及待确认事项。即使计算全程没有写文件，批量清洗、完整汇总、制成对比表或生成用户要的正式结果，仍须等到获准执行。发现能改变目标时，同轮交代必要事实并询问总体目标。
+明确获准先查时，先确定哪项未知会改变总体目标、交付对象或使用边界。每次读取前先核对工具实参，只读解决该问题所需的字段、行范围或少量样本，并遵守用户给的上限。指定文件已能直接定位时，只读取获准范围，定位无需列出同目录的其他文件。例如只准看表头和几个样例时，使用有限行读取或只消耗指定行数的迭代器。读取工具没有范围参数时，改用支持有界读取的工具；当前工具都无法做到时，说明缺口。禁止整份载入后只展示前几行，也禁止用计数、分组、连接、比对或汇总扫描全量来代替取样。样本无法证明全量覆盖、总数或一致性时，说明已知范围及待确认事项。即使计算全程没有写文件，批量清洗、完整汇总、制成对比表或生成用户要的正式结果，仍须等到获准执行。发现能改变目标时，同轮交代必要事实并询问总体目标。
 
 ### 新任务开场 intake
 
@@ -146,12 +146,12 @@ python3 /absolute/path/task-driver/scripts/workflow_control.py next \
 
 讨论收口必须遵守[主控入口](../SKILL.md#接到任务后的第一步)。状态检查记录该流程实际发生的事件，并按以下规则填写输入和处理返回结果。
 
-1. 覆盖尚未核对或仍有影响方案的待决项时，必须先补查可核实事项，再就仍需用户决定的事项使用 `decision` 交接。收到用户答复后必须重新核对剩余待决项。仍有待决项时禁止请求结束讨论。用户明确要求草案且正文仍有缺口时，可按当前计划请求交付标明缺口的讨论稿，并遵守[讨论最终回复](#讨论最终回复)的交接要求。
-2. 覆盖核对通过且没有必要待决项时，`next` 返回 `request_plan_transition`。 首次发送这道问题前，当前状态保持 `continue`，`next_action` 记录待发送的收口问题；不得预填该问题的 `wait_evidence` 或 `discussion_closure_question_source`。`final` 成功后直接发送已核对的正文，不在发送前追加一次“已送达”的状态写入。必须用 `plan_transition` 实际询问用户是否结束讨论并开始展示正式计划和验收目标，发出后必须停在讨论阶段等待答复（`phase:discussion`、`status:wait_user`）。`wait_evidence` 和 `discussion_closure_question_source` 必须引用同一个实际发出的问题。等待期间必须沿原状态续接，插问答完可回到同一个收口问题。开场要求计划、要求直接实施、回答单项或补充材料时，必须仅更新对应意图或讨论内容，禁止登记为收口答复。
+1. 普通问题按当前依据和依赖核对。影响本题的事实先查，再用 `decision` 交接，整体覆盖可以尚未完成。收到答复只更新实际覆盖项，继续可做的工作。觉得没有下一问时，回到原始目标和最新完整要求复盘全局。仍有待决项时禁止请求结束讨论。用户明确要求草案且正文仍有缺口时，可按当前计划请求交付标明缺口的讨论稿，并遵守[讨论最终回复](#讨论最终回复)的交接要求。
+2. 复盘覆盖通过且没有必要待决项时，使用当前 `next` 或 `prepare` 返回的 `coverage_scope_sha256`，提交 `coverage_checked:true` 与 `discussion_coverage:{scope_sha256,source,findings}`。`source` 和 `findings` 都填非空文本。`source` 指向实际原始要求和后续来源，`findings` 可用多行文本逐项写明重要结果如何交付和验收、关键例外和待查处置。目标、适用要求、决定或关键材料变化时重查受影响证据，再取得当前范围哈希。只在状态基线中登记会改变计划的事实来源，等待和普通回合不使覆盖失效。证据齐备时 `next` 返回 `request_plan_transition`。 首次发送这道问题前，当前状态保持 `continue`，`next_action` 记录待发送的收口问题；不得预填该问题的 `wait_evidence` 或 `discussion_closure_question_source`。`final` 成功后直接发送已核对的正文，不在发送前追加一次“已送达”的状态写入。必须用 `plan_transition` 实际询问用户是否结束讨论并开始展示正式计划和验收目标，发出后必须停在讨论阶段等待答复（`phase:discussion`、`status:wait_user`）。`wait_evidence` 和 `discussion_closure_question_source` 必须引用同一个实际发出的问题。等待期间必须沿原状态续接，插问答完可回到同一个收口问题。开场要求计划、要求直接实施、回答单项或补充材料时，必须仅更新对应意图或讨论内容，禁止登记为收口答复。
 3. 必须取得用户针对这道收口问题的明确肯定答复，并核对范围与决定仍然有效，再记 `discussion_closed:true`。`discussion_closure_question_source` 必须指向实际发出的问题，`discussion_closure_source` 必须指向用户对该问题的肯定答复，两者必须来自不同消息。用户继续讨论或新信息使原问题失效时，必须立即清除旧收口问题和待答引用，处理受影响事项，并按当前范围重新收口。主控必须对照对话核对问题是否实际发出、答复是否同意当前范围，脚本只核对结构。
 4. 调用 `next` 时必须同时传入问题发出后的实际待答状态 `previous` 和收到答复后的实际 `state`，两者可从上下文恢复。检查器核对待答问题的引用及前后影响方案的决定。首次展示必须有有效的收口问答。取得 `present_plan` 后必须进入 `planning`，并在同轮展示正式计划和验收目标。禁止在收口确认前展示正式计划或验收目标或开始执行。展示后仍必须另行取得针对已展示内容的[执行确认](#首次执行的确认顺序)。旧计划需要补齐目标时，`previous` 必须保留实际展示过的旧计划及来源。明确暂停、任务到此结束或已有结果满足任务时，必须按[相应交接](#讨论最终回复)处理。
 
-首次展示正式计划前，即使草稿已写好，`plan.presented` 也必须保持 `false`，目标也必须保持未展示。必须使用真实状态调用 `next`，取得 `present_plan` 并按[正式计划正文检查](#正式计划正文检查)校验后再发送正文。禁止将即将发送的“本轮最终正文”填为已发生的 `evidence` 或 `wait_evidence`。下例是用户已明确肯定收口且正式计划仍未发出时的 `state`。必须用实际决定和消息来源替换示例，禁止把空决定列表当作自动闭合。
+首次展示正式计划前，即使草稿已写好，`plan.presented` 也必须保持 `false`，目标也必须保持未展示。必须使用真实状态调用 `next`，取得 `present_plan` 并按[正式计划正文检查](#正式计划正文检查)校验后再发送正文。禁止将即将发送的“本轮最终正文”填为已发生的 `evidence` 或 `wait_evidence`。首次计划和目标实际送达后，按[退场规则](subagents.md#讨论审查员)关闭讨论审查员。登记已送达的计划及目标时，从 `state` 移除活动的 `discussion_reviewer`，以新的 `discussion_reviewer_change_source` 引用实际退出依据。下例是用户已明确肯定收口且正式计划仍未发出时的 `state`。必须用实际决定和消息来源替换示例，禁止把空决定列表当作自动闭合。
 
 ```json
 {"task_id":"当前任务","phase":"discussion","status":"continue","next_action":"核对收口答复后展示正式计划和验收目标","decisions":[],"plan":{"presented":false},"coverage_checked":true,"plan_requested":false,"discussion_closed":true,"discussion_closure_question_source":"实际发出的收口问题消息","discussion_closure_source":"用户肯定答复的消息","gates":{"plan":null,"goals":null,"execution":null,"subagents":null}}
@@ -235,7 +235,7 @@ python3 /absolute/path/task-driver/scripts/workflow_control.py next \
 
 必须按[计划覆盖核对](planning.md#正式计划的覆盖核对)整理本次展示所依据的必要行为，用 `final` 检查实际待发送的正文。首次展示正式计划时，必须使用 `planning` 阶段、尚未展示的当前状态和可核实的 `previous`。已展示后补齐或修订时，必须在 `planning` 或 `goals` 阶段沿用原展示记录及现有权限。正式修订必须在 `final` 输入中标明 `formal_plan:true`。首次展示、旧计划补齐和正式修订都必须提交 `plan_coverage`，普通内容确认无需提供。执行受阻且本轮专门补齐旧计划和目标时，必须按 `next` 返回的 `plan_supplement` 处理。一般独立查询必须沿用原分流。暂停、有阻塞待决项或仍依赖原操作时，必须先处理当前下一动作。禁止在正文送达前标记为已展示。
 
-在现有 `state`、`previous` 和 `draft_reply` 外加入 `plan_coverage`，逐项记录原始 `source`、可复现的 `trigger`、可观察的 `expected`。主控把整份计划和验收正文与来源逐项对照，核对条件、动作、结果、否定及适用边界。有缺项或反向承诺时先修正文。传顶层 `semantic_review`，填写 `target:formal_plan` 和实际全文哈希，确认 `checks.coverage_complete`、`checks.conditions_and_results_match` 以及 `checks.no_scope_drift`。脚本检查清单字段和复核回执；正文可按实际业务自然表述。
+首次送检时，含 `goals.included/excluded` 的 `state` 同时填写相同范围的 `goal_scope_baseline:{included,excluded}`。两个 `presented` 字段保持 `false`。在现有 `state`、`previous` 和 `draft_reply` 外加入 `plan_coverage`，逐项记录原始 `source`、可复现的 `trigger`、可观察的 `expected`。主控把整份计划和验收正文与来源逐项对照，核对条件、动作、结果、否定及适用边界。有缺项或反向承诺时先修正文。传顶层 `semantic_review`，填写 `target:formal_plan` 和实际全文哈希，确认 `checks.coverage_complete`、`checks.conditions_and_results_match` 以及 `checks.no_scope_drift`。脚本检查清单字段和复核回执；正文可按实际业务自然表述。
 
 ## 受阻状态报告
 
@@ -243,7 +243,7 @@ python3 /absolute/path/task-driver/scripts/workflow_control.py next \
 
 ## 讨论最终回复
 
-正常讨论必须以一个当前内容问题或转阶段问题收口。免问和等待必须使用下列对应交接类型。
+先完成当前可做的调查和交付。确需现在取得用户决定，或事实和取舍全部核对后可询问是否结束讨论时，才以相应问题结束当轮回复。阶段结果交付和真实等待使用下列对应交接类型。
 
 以下展示讨论阶段最终回复的本轮字段。实际调用还必须提交 `previous`，取上一份完整的已检查状态。提交讨论交接时必须标明真实讨论阶段。其他阶段只有按插问路径交接时才使用 `discussion_handoff`。`semantic_review` 只表示语义复核契约已填写，不证明复核者真的独立或判断正确。
 
@@ -253,6 +253,9 @@ python3 /absolute/path/task-driver/scripts/workflow_control.py next \
 
 `discussion_handoff.kind` 必须使用下列值之一。
 
+- `discussion_report` 用于用户明确要求先看阶段结果并暂缓收口。本轮能查的关键事实先查，能交付时保留以后才用到的待决项，直接交付当前结果。状态保持 `discussion/continue`，用 `discussion_report_source`（附实际消息定位）、`discussion_report_result` 和 `next_action` 记录本次要求、实际结果与续接点。若必须先回答才能完成当前报告，用 `discussion_report_dependency_id` 引用该项待决。按它的真实前置依赖选出当前可答问题，后续计划的原顺序和待决项留在原记录中。取得可交付结果时移除该字段。确需等待工具时，用实际操作回执和 `next_dependency_evidence` 说明该结果对本次报告的影响，先处理当前还能完成的工作。复核 `result_delivered`、`stage_limit_preserved`、`no_available_work`（本轮阶段交付）和 `no_user_question`。
+- 阶段报告实际送达后，在同一状态保存实际发送消息的稳定定位 `discussion_report_delivery_source`，并把 `next`、`prepare` 或回复检查返回的 `discussion_report_sha256` 填为 `discussion_report_delivery_sha256`。生成草稿或通过审查后仍须以实际消息确认送达。更换请求或结果时，清除活动送达字段。用户明确解除阶段限制时，清除本轮报告的活动字段并接回原待决或收口流程。每次清除或更换送达字段时，保留 `discussion_report_delivery_history`，并用前一次的实际发送消息定位作为键、对应报告哈希作为值追加一条记录。生成器自动保存这段历史，手工入口需带入原状态和完整历史。旧记录带送达来源但缺哈希时，先核对历史实际消息，确认当前要求和结果匹配后再补绑。证据仍有缺口时先核对送达情况，以免跳过或重发。手工增量状态用移除动作清理活动字段，生成器 `patch` 用 `null` 移除活动报告字段和对应的来源引用。
+
 - `decision` 用于存在阻塞计划的 `pending` 决定时。该决定必须填写 `question`，`decision_id` 必须对应其中一项。必须通过 `semantic_review` 核对正文问题实际对应当前待决项，并按[提问语义复核](discussion.md#提问语义复核)填写 `question_basis`。问题无需逐字复制 `question`。待决项缺少显式问题、语义复核目标不一致或复核未通过时，校验失败。`next` 返回 `present_incomplete_plan`，或计划请求仍有缺口时，正文还必须交付绑定当前 `plan_request_source` 的缺口草案，语义复核必须填写 `incomplete_plan_delivered:true`。只问问题时计划请求仍待交付。
 - 新任务首次收口前，逐项对照原始请求、用户答复和已有记录，为 `decided`、已落实的 `delegated` 和 `excluded` 填写 `implementation` 和 `verification`。排除项说明如何守住并验证边界。保留原编号、值和来源。正文逐项说明实际做法、怎么验，并以一个实际询问是否结束讨论且转入计划和验收目标的问题收口。
 - 通过语义复核确认 `checks.requirements_covered`、`checks.source_meaning_preserved` 和 `checks.no_new_material_choices`。按实际的来源和条件判断正文是否覆盖做法及验法。`discussion_handoff.approach_basis` 以 `decision_id` 指向主控自检所依据的一条实际做法，`source_quote` 逐字摘自该记录的 `source` 作为可核对引用。用实际提案和回答理解简答确认，用授权对象和范围理解委托。只要求比较资料时不能把某方案记作已认可。
@@ -260,8 +263,8 @@ python3 /absolute/path/task-driver/scripts/workflow_control.py next \
 - 首次提出收口时，`discussion_handoff.choice_basis` 必须覆盖原请求和待发方案中的实质选择。已决定、已落实委托及已排除的记录都须引用，每项以 `decision_id` 和以原值填写的 `choice` 对回记录。决定来源必须支持采用该做法，范围或调研指令只支持其自身。排除项缺少原值时引用其主题，来源只支持排除本项。没有已决记录且确无实质选择时，用只含 `no_material_choice_reason` 的对象说明理由，并按下文提供已确认要求和限制做法的证据。空记录和单独一句理由无法通过新任务首次收口。检查器只验证引用及结构，语义由主控核对。恢复等待同一收口答复时复用原核对。
 - `plan_transition` 用于已核对覆盖、没有阻塞计划的待决项，且本轮计划尚未展示时。`next` 必须已返回 `request_plan_transition`。重开讨论时必须保留旧展示来源。最后一条非空正文必须是一个问题，该问题必须符合[收口要求](#首次从讨论转入计划)，语义复核必须核对过渡意图。两种复核方式均保留上文的可校验摘要，并按同一规则核对补充说明。
 - `return_to_main` 仅用于 `next` 返回 `ask_return_to_main` 时，按下文[插问的结果与返回](#插问的结果与返回)复核本轮结果及返回问题。
-- 无关插问按下文[插问的结果与返回](#插问的结果与返回)交付时，可凭用户对返回主线的明确拒绝使用 `waived`。其余 `waived` 用于明确暂停或任务结束，状态分别为 `paused` 或 `complete`。必须填写实际来源及 `semantic_review`。暂停恢复后清除与暂停对应的旧免问依据。
-- `tool_wait` 仅用于当前状态及 `next` 路由均为 `wait_tool`，且没有阻塞讨论的待决事项、活动插问或可继续独立工作的情况。引用实际工具观测，有登记操作时沿用其 `evidence`；未登记时在 `wait_evidence` 引用可查的工具事件。若还欠计划草案，只有实际查询确实阻塞草案时才能等待，并在该操作的 `next_dependency_evidence` 写明依赖依据。请求首次到达或变更时重新核对草案是否可带缺口先交付，旧依赖不能代替对当前请求的判断。必须已完成覆盖检查，正文必须说明实际等待原因与续接点，禁止提问。可报告尚在运行或结果未知的原操作。阻塞操作明确失败时必须先分类。必须保留原阶段、授权及操作标识，结果返回后必须重新核对状态并续接。禁止把等待记为用户暂停或目标完成。
+- 无关插问按下文[插问的结果与返回](#插问的结果与返回)交付时，可凭用户对返回主线的明确拒绝使用 `waived`。其余 `waived` 用于明确暂停或任务结束，状态分别为 `paused` 或 `complete`。必须填写实际来源及 `semantic_review`。真实暂停恢复后清除旧免问依据。原话只限制某动作却被误记为讨论暂停时，保留实际前态，以 `discussion_pause_correction:{source,reason}` 引用原暂停来源与误判原因，清除无效免问依据并继续。对实际暂停须遵守用户最新指令。
+- `tool_wait` 仅用于当前状态及 `next` 路由均为 `wait_tool`，且本轮没有可先处理的待决、活动插问或可继续独立的工作。阶段报告按上文核对本次报告的依赖。普通讨论须核对所有阻塞当前讨论的待决。引用实际工具观测，有登记操作时沿用其 `evidence`，未登记时在 `wait_evidence` 引用可查的工具事件。若还欠本轮计划草案，只有实际查询确实阻塞草案时才能等待，并在该操作的 `next_dependency_evidence` 写明依赖依据。请求首次到达或变更时重新核对草案是否可带缺口先交付，旧依赖不能代替对当前请求的判断。正文必须说明实际等待原因与续接点，禁止提问。整体覆盖可以尚未完成。可报告尚在运行或结果未知的原操作。阻塞操作明确失败时必须先分类。必须保留原阶段、授权及操作标识，结果返回后必须重新核对状态并续接。禁止把等待记为用户暂停或目标完成。
 
 ### 已确认要求只有一种做法
 
@@ -304,7 +307,7 @@ python3 scripts/workflow_control.py record-check --project "$project" --summary 
 
 局部结果必须在同轮交付并接回相关议题。等待用户时实际提出下一项必要问题，或在核对通过后提出讨论收口问题。
 
-讨论中等待具体决定时，在实际问题已发出后用 `wait_decision_id` 指向原树节点。它已经有答案或被实际来源解决时，清除旧等待并重算下一步。明确暂停继续保留暂停；问题未解决则保留原节点。补充要求或交付文档后，必须把最新回答与局部结果合入原任务，以实际上一状态重跑 `next`，并用 `final` 或生成入口检查同一条续接回复。
+实际提出讨论问题后才登记 `status:wait_user`。同时填写 `wait_reason` 说明正在等哪个决定，以及 `wait_evidence` 引用实发问题。具体决定还用 `wait_decision_id` 指向原树节点；收口问题使用 `discussion_closure_question_source` 引用同一实发问题。已有答案或被实际来源解决时，清除旧等待字段并重算下一步。明确暂停继续保留暂停；问题未解决则保留原节点。补充要求或交付文档后，必须把最新回答与局部结果合入原任务，以实际上一状态重跑 `next`，并用 `final` 或生成入口检查同一条续接回复。
 
 插入请求必须用 `interruptions` 数组记录，原阶段和状态必须保留在原字段。必须先以原状态调用 `next`。临时事项必须填写 `id`、`request`、用户消息 `source`、`status:continue` 和 `next_action`。必须等待脚本返回，将 `resume_point` 原样放回该项并保存后，再调用临时事项的工具，禁止并行。恢复点只包含原环节、状态、下一动作及等待依据，禁止复制完整计划和目标。禁止仅因插问把原待答问题记为已答。嵌套插入必须按顺序追加，禁止覆盖未完成事项。
 
@@ -338,4 +341,4 @@ python3 scripts/workflow_control.py record-check --project "$project" --summary 
 
 目标展示后进入执行、验证、审查或完成时，必须传入 `{"previous":上一状态,"state":当前状态}`，核对当前范围与上一快照及实际变化。缺少上一状态时，脚本返回 `repair_state`，禁止将新目标直接送入 `next` 或 `check` 当作已通过。计划请求撤回、暂停恢复或决定变化等其他情况，需要跨轮检查时也必须传入实际上一状态。此时输出 `scope: structure_and_changes`。`decided`、`delegated` 和 `excluded` 的变更及删除，必须核对来源和继续使用原授权的影响。同一事项在有效委托内调整实际决定时，可复用原来源，并必须在现有 `impact_review.reason` 说明委托范围及影响，无需另索授权。若本次计划已在上一状态实际交付、本轮才清除请求，`plan_request_delivery_source` 必须指向本次实际交付。禁止用旧计划冒充新请求的交付。
 
-`scope: structure_only` 表示只检查结构。来源是否真实、决定是否理解正确、问题是否覆盖完整、消息是否实际送达，都必须由主控核对。脚本无法强迫模型调用。消息记录文件不可访问时，可依据可用对话判断下一步。证据无法核实时，必须保留未知，禁止用普通文件冒充宿主回执。原有摘要的写入、并发和恢复必须遵守[记录模块](state-recovery.md)。检查器不会替换摘要文件。
+`scope: structure_only` 表示只检查结构。来源是否真实、决定是否理解正确、问题是否覆盖完整、消息是否实际送达，都必须由主控核对。脚本无法强迫模型调用。启用固定讨论审查员时，现有状态登记 `discussion_reviewer:{agent_id,authorization_source}`。复核带当前 `next` 或 `prepare` 返回的 `review_context_sha256`，置于 `semantic_review.reviewed_context_sha256`，并沿用完整正文哈希。待决问句改变时先取新指纹，复核受影响的拟发问题。独立复核附同一 `agent_id`、真实 `review_id` 和 `authorization_source`。进入分析状态后沿用同一审查者。用户撤销、宿主确认必须换人或正式展示后的正常退场，使用 `discussion_reviewer_change_source` 记录实际原因和出处。业务执行中的状态不得含活动的 `discussion_reviewer`。首次正式展示先取得拟展示状态的当前指纹，再审实际拟发正文。无法复核时用 `reviewer:main` 和实际 `fallback_evidence`，按同等标准完成当前检查。消息记录文件不可访问时，可依据可用对话判断下一步。证据无法核实时，必须保留未知，禁止用普通文件冒充宿主回执。原有摘要的写入、并发和恢复必须遵守[记录模块](state-recovery.md)。检查器不会替换摘要文件。

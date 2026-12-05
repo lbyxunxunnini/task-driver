@@ -266,7 +266,7 @@ class InterruptionReturnTests(unittest.TestCase):
                 self.assertEqual('wait_user', cli('next', approved, archived)['action'])
                 self.assertFalse(cli('check', approved, dict(archived, gates=premature_gates))['ok'])
                 paused = dict(waiting, status='paused', wait_reason='用户另行暂停主任务',
-                              discussion_question_waiver_source='用户第21条：请先暂停主任务')
+                              discussion_question_waiver_source='用户第21条：请先暂停主任务', discussion_pause_scope='discussion')
                 self.assertTrue(cli('next', waiting, paused)['hold_main'])
                 self.assertFalse(cli('check', waiting, dict(paused, next_action='执行原计划'))['ok'])
                 paused_archive = dict(paused, interruptions=[], branch_history=history)
@@ -305,7 +305,7 @@ class InterruptionReturnTests(unittest.TestCase):
     def test_cli_delivers_and_archives_only_the_interruption_under_current_hold(self):
         previous = self.snapshot(dict(self.frame, return_instruction_source='用户：做完继续'))
         closed = dict(self.closed, revoked_return_sources=['用户：做完继续'])
-        for hold in [dict(status='paused', wait_reason='用户叫停原任务', discussion_question_waiver_source='用户：主任务暂停')]:
+        for hold in [dict(status='paused', wait_reason='用户叫停原任务', discussion_question_waiver_source='用户：主任务暂停', discussion_pause_scope='discussion')]:
             with self.subTest(hold=hold):
                 active = dict(self.snapshot(closed), **hold)
                 self.assertEqual([], controller.validate_transition(previous, active))

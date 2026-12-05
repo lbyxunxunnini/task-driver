@@ -51,7 +51,7 @@
 
 `goals.presented` 为真时必须同时存在 `included`、`excluded` 和 `evidence_map`。没有用户明确排除项时，`excluded` 必须是空列表；尚未取证时，`evidence_map` 必须是空对象 `{}`。拟验证方式必须写在计划步骤或正文的“验证方式”，禁止当作实际证据。已有真实证据必须按实际覆盖保留，范围变化时必须重核适用性，禁止为套初次展示格式清空有效证据。按证据收口前必须补齐覆盖；证据必须说明验证方式和实际观察结果，禁止只写“已测试”或复用无关目标的证据。
 
-必须用 `goal_scope_baseline` 保存最后一次已确认目标的 included/excluded 快照。初次展示时该快照必须与当前范围一致；中途隐藏目标时必须保留旧快照，禁止因 `presented:false` 丢掉旧范围。范围变化且取得来源后必须更新快照。脚本用它识别“旧目标 A → 隐藏 → 新目标 B”的跨轮变更。
+首次为 `next` 或 `final` 提交拟展示的 `goals.included/excluded` 时，在同一个 `state` 内填 `goal_scope_baseline:{included,excluded}`，逐项复制本轮拟展示范围。此时 `plan.presented` 和 `goals.presented` 均保持 `false`，等实际送达才登记展示及来源，另按真实答复登记确认。之后用基线保存最近有效范围。中途隐藏目标时保留旧基线，范围变化且取得来源后再更新。脚本用它识别“旧目标 A → 隐藏 → 新目标 B”的跨轮变更。
 
 用户改变 included、excluded 或验收范围时，必须按新要求形成新目标并记录实际确认来源，按[上文范围变更规则](#问题与目标映射)保留旧目标。禁止把已排除项继续留在 included，或仅补充 evidence_map 就重开目标确认。
 

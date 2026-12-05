@@ -47,7 +47,7 @@ GUIDANCE = {
         '开始执行前，必须另行取得用户对已展示内容的明确执行授权。用户后续明确授权时，必须沿用有效确认继续，禁止重复询问。'
     ),
     'request_plan_transition': (
-        '调查分析完成且没有待决项时，必须保持讨论阶段，先更新并读回当前任务摘要，当前位置为等待用户同意。逐条说明已确认要求怎么做、怎么验。完成 semantic_review 后，'
+        '收口前必须从原始目标、最新完整要求和实际来源重查交付、验法与关键例外。发现可查缺口就查，仍有实质取舍就问；待决表为空和结构回执不能代替复盘。逐条说明已确认要求怎么做、怎么验。完成 semantic_review 后，'
         '必须以一个实际发出的收口问题结束回复，询问用户是否结束讨论并开始展示正式计划与验收目标。'
         '发出问题后必须等待用户答复。进入计划阶段前，必须取得用户针对该问题的明确肯定答复。'
         '即使用户已经给出完整方案、要求直接执行或要求展示计划，也必须完成这次收口问答。'
@@ -63,10 +63,12 @@ GUIDANCE = {
         '只有用户或适用规则明确将该选择交给他人，才能以委托结束该子项。技术人员待确认可行性不能替代产品取舍；当前组仍有此类取舍时继续问本组。'
         '转到下一组前，用上一次 next 实际检查的状态作 previous。保留原组待决项编号和剩余取舍；有取消或拆分时，用实际依据说明原项的去向。'
         '仍有必须由用户决定的待决项时，必须完成 semantic_review，并以一个当前的具体问题结束最终回复。'
-        '待决项消除后必须按新路由处理收口或适用的免问情况。收到答复后必须重新核对剩余待决项。'
+        '收到答复只更新其实际覆盖范围。没有下一问时从原始目标复盘所有重要结果及关键事实，再按新路由行动。'
         '禁止重问已决事项、编造问题或在仍有待决项时请求结束讨论。'
     ),
-    'check_coverage': '必须先核对目标、已有资料、决定和未决事项，再以新状态检查。禁止编造问题。',
+    'check_coverage': ('从原始目标和最新完整要求逐项核对做法、验法、关键例外与实际来源。必须实际补查影响方案的事实。'
+                       '确需用户决定的取舍登记为待决。只有复盘通过才提交 discussion_coverage 和 coverage_checked:true。'),
+    'discussion_report': '先交付用户要求的已核实阶段结果，保留讨论和待决事项。后续计划才需要的答复不用重问。',
     'continue_local': '必须先完成已获授权的独立或局部动作，并保持原等待或受阻状态。禁止扩大用户限定的范围。',
     'local_complete': '必须交付局部结果并保留原任务恢复点。',
     'check_operation': (
@@ -90,11 +92,13 @@ GUIDANCE = {
         '执行入口尚未通过。必须核对分析闭合、讨论闭合、编号步骤、计划与目标确认、执行授权、子代理设置和目标跟踪回执。'
         '开始业务动作前必须运行 begin 并取得 execution_receipt。'
     ),
-    'start_step': '必须从当前编号步骤开始。标记该步骤完成前，必须取得实际结果和证据。禁止提前开始或勾选后续步骤。',
+    'start_step': ('必须从当前编号步骤开始。持有有效执行回执且任务类型和授权允许时，优先评估把已就绪的工作交给代理。'
+                   '有依赖时须先核对前序结果，再串行交接。标记当前步骤完成前须取得实际结果和证据。禁止提前开始或勾选后续步骤。'),
     'continue_step': '必须继续当前进行中的编号步骤。进入下一步前必须完成该步骤并核对证据。',
     'step_blocked': '当前步骤受阻。必须先说明已完成部分、失败原因和是否影响后续步骤。禁止跳过该步骤。',
     'steps_complete': '所有编号步骤已完成。必须进入验证与审查，禁止继续做未列入计划的新业务动作。',
-    'continue_analysis': '当前仍在分析阶段。必须将当前动作限定在补充事实、核对范围和进入讨论。禁止执行任何业务写入。',
+    'continue_analysis': ('继续补充事实、核对范围和发现真取舍。在适用授权与宿主能力内，优先评估能独立产出有效证据的只读调查分工。'
+                          '复杂任务可安排独立的讨论审查员。禁止在分析阶段开始实施或写入业务文件。'),
 }
 USER_REQUESTED_COMPLETION_GUIDANCE = (
     '用户明确要求完成，必须按要求将业务标记完成，在 unverified_goals 和正文中逐项说明未验证目标、原因和影响，并记录 completion_request_source。'
@@ -195,9 +199,9 @@ def observed_discussion_operations(operations):
             and isinstance(op.get('evidence'), str) and op['evidence'].strip()]
 
 
-def plan_wait_has_current_dependency(state, previous=None):
+def wait_has_current_dependency(state, previous, request_source):
     new_request = isinstance(previous, dict) and (
-        previous.get('plan_request_source') != state.get('plan_request_source'))
+        previous.get(request_source) != state.get(request_source))
     old_operations = operations_by_id(previous) if new_request else {}
     return any(has_new_source(op.get('next_dependency_evidence'), op['evidence'])
                and has_new_source(op.get('next_dependency_evidence'),
@@ -1058,6 +1062,46 @@ def validate(s):
         errors.append('plan must be presented before goals or execution')
     if not isinstance(s.get('coverage_checked'), bool):
         errors.append('coverage_checked must be true or false')
+    for key in ('discussion_report_source', 'discussion_report_result', 'discussion_report_delivery_source'):
+        if key in s and not nonempty_text(s[key]):
+            errors.append(key + ' requires actual evidence')
+    if 'discussion_report_dependency_id' in s and (
+            not nonempty_text(s['discussion_report_dependency_id'])
+            or not s.get('discussion_report_source') or s.get('discussion_report_result')):
+        errors.append('report dependency requires a current incomplete discussion report and a decision ID')
+    if s.get('discussion_report_delivery_source') and not s.get('discussion_report_result'):
+        errors.append('discussion report delivery requires its actual result')
+    if 'discussion_report_delivery_sha256' in s and not has_discussion_report_delivery(s):
+        errors.append('discussion report delivery must match the current request and result')
+    delivery_history = s.get('discussion_report_delivery_history', {})
+    if not isinstance(delivery_history, dict) or any(
+            not nonempty_text(source) or not nonempty_text(report_hash)
+            for source, report_hash in delivery_history.items()):
+        errors.append('discussion report delivery history must map actual message sources to report hashes')
+    elif s.get('discussion_report_delivery_source'):
+        delivery_source = s['discussion_report_delivery_source']
+        if any(not has_new_source(delivery_source, source, normalize_spacing=True)
+               and report_hash != discussion_report_hash(s) for source, report_hash in delivery_history.items()):
+            errors.append('a delivery source already belongs to a different discussion report')
+    if s.get('discussion_report_result') and not s.get('discussion_report_source'):
+        errors.append('discussion report result requires the current user request')
+    if (s.get('discussion_report_result') and not s.get('discussion_report_delivery_source')
+            and s.get('status') == 'wait_user'):
+        errors.append('deliver the requested discussion report before waiting on a later decision')
+    if s.get('discussion_report_source') and (s.get('phase') != 'discussion' or s.get('status') == 'paused'
+                                               or discussion_transition_confirmed(s)):
+        errors.append('a discussion report keeps discussion open; it is neither pause nor confirmed closure')
+    if 'discussion_reviewer' in s:
+        reviewer = s['discussion_reviewer']
+        if not isinstance(reviewer, dict) or any(not nonempty_text(reviewer.get(key)) for key in
+                                                ('agent_id', 'authorization_source')):
+            errors.append('discussion reviewer requires the actual agent and applicable authorization')
+        goals = s.get('goals')
+        plan_and_goals_delivered = (plan.get('presented') is True and isinstance(goals, dict)
+                                    and goals.get('presented') is True)
+        if (s.get('phase') in ('execution', 'verification', 'review') or
+                s.get('phase') in ('planning', 'goals') and plan_and_goals_delivered):
+            errors.append('close the discussion reviewer after delivering the plan and goals; remove it before execution')
     if not isinstance(s.get('plan_requested'), bool):
         errors.append('plan_requested must be true or false')
     elif s['plan_requested']:
@@ -1367,7 +1411,7 @@ def validate_branch_handoff(previous, current, old_frames, new_frames, main_reco
         changes -= {'scope_limited', 'scope_limited_source', 'local_only', 'local_only_source', 'local_done',
                     'discussion_question_waiver_source'}
         if 'paused' in (previous.get('status'), current.get('status')):
-            changes -= {'status', 'wait_reason', 'wait_evidence', 'resume_source'}
+            changes -= {'status', 'wait_reason', 'wait_evidence', 'resume_source', 'discussion_pause_scope'}
     for before, after in zip(old_frames, new_frames[:-1]):
         if make_resume_point(before) != make_resume_point(after):
             return ['delivering an interruption result must preserve its parent interruption']
@@ -1447,7 +1491,8 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
                 if interruption_holds_main(previous):
                     prior_parent = old_frames[-2] if new_frames else previous
                     held_fields = ('scope_limited', 'scope_limited_source', 'local_only', 'local_only_source',
-                                   'local_done', 'discussion_question_waiver_source', 'gates', 'execution_scope',
+                                   'local_done', 'discussion_question_waiver_source', 'discussion_pause_scope',
+                                   'gates', 'execution_scope',
                                    'plan', 'goals', 'decisions', 'confirmed_requirements')
                     if (make_resume_point(previous) != make_resume_point(current) or
                             make_resume_point(prior_parent) != make_resume_point(parent) or
@@ -1546,12 +1591,32 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
         if not isinstance(new_goals, dict) or new_goals.get('presented') is not True:
             errors.append('first formal plan and goals must be presented together')
     current_goals = current.get('goals')
+    old_reviewer = previous.get('discussion_reviewer')
+    if (isinstance(old_reviewer, dict) and previous.get('phase') in ('analysis', 'discussion', 'planning', 'goals')
+            and old_reviewer != current.get('discussion_reviewer')
+            and not has_new_source(current.get('discussion_reviewer_change_source'),
+                                   previous.get('discussion_reviewer_change_source'))):
+        errors.append('changing the assigned discussion reviewer requires a current source')
+    delivery_source = current.get('discussion_report_delivery_source')
+    if (nonempty_text(delivery_source) and
+            not has_new_source(delivery_source, previous.get('discussion_report_delivery_source'),
+                               normalize_spacing=True) and
+            discussion_report_hash(previous) != discussion_report_hash(current)):
+        errors.append('a changed discussion report requires its own delivery source')
+    required_delivery_history = discussion_report_delivery_history(previous, current)
+    if required_delivery_history:
+        current_history = current.get('discussion_report_delivery_history', {})
+        if not isinstance(current_history, dict) or any(
+                current_history.get(source) != report_hash for source, report_hash in required_delivery_history.items()):
+            errors.append('keep historical discussion report delivery sources when continuing')
     reopening_discussion = (current.get('phase') == 'discussion' and
                             new_plan_shown and
                             isinstance(current_goals, dict) and current_goals.get('presented') is True)
     discussion_changed = (discussion_decisions(previous) != discussion_decisions(current) or
                           previous.get('goal') != current.get('goal') or
-                          previous.get('confirmed_requirements', []) != current.get('confirmed_requirements', []))
+                          previous.get('confirmed_requirements', []) != current.get('confirmed_requirements', []) or
+                          (has_discussion_coverage(previous) and
+                           discussion_scope_hash(previous) != discussion_scope_hash(current)))
     old_closure_question = previous.get('discussion_closure_question_source')
     if (previous.get('phase') == 'discussion' and not discussion_transition_confirmed(previous)
             and not confirmed and old_closure_question
@@ -1584,7 +1649,8 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
         if not isinstance(source, str) or not source.strip():
             errors.append('withdrawing plan request requires source')
     if previous.get('status') == 'paused' and current.get('status') != 'paused':
-        if not verified_resume and not has_new_source(current.get('resume_source'), previous.get('resume_source')):
+        if (not verified_resume and not corrects_discussion_pause(previous, current)
+                and not has_new_source(current.get('resume_source'), previous.get('resume_source'))):
             errors.append('resuming paused task requires source')
     if (previous.get('phase') == current.get('phase') == 'discussion'
             and previous.get('status') == current.get('status') == 'wait_user'
@@ -1610,7 +1676,9 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
     if (current.get('phase') == 'discussion' and current.get('status') == 'wait_tool'
             and current.get('plan_requested') is True and isinstance(new_plan, dict)
             and current.get('plan_request_source') != previous.get('plan_request_source')
-            and pending_plan_request_action(current) and not plan_wait_has_current_dependency(current, previous)):
+            and pending_plan_request_action(current)
+            and not current_discussion_report(current)
+            and not wait_has_current_dependency(current, previous, 'plan_request_source')):
         errors.append('new plan request requires current evidence before waiting for its draft')
     old_waiver = previous.get('discussion_question_waiver_source')
     new_waiver = current.get('discussion_question_waiver_source')
@@ -1620,6 +1688,9 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
             and any(not has_new_source(new_waiver, source, normalize_spacing=True)
                     for source in (old_waiver, previous.get('scope_limited_source'), previous.get('local_only_source')))):
         errors.append('pausing discussion requires a new explicit pause source')
+    if (current.get('phase') == 'discussion' and current.get('status') == 'paused'
+            and previous.get('status') != 'paused' and current.get('discussion_pause_scope') != 'discussion'):
+        errors.append('pausing discussion requires an assessment that the user explicitly paused discussion itself')
     if (old_waiver and new_waiver == old_waiver and current.get('status') != 'paused'
             and (previous.get('status') == 'paused' or left_local_only)):
         errors.append('discussion question waiver cannot persist across resume')
@@ -1648,7 +1719,8 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
                         errors.append('removed pending decision requires the source that resolved or replaced it: ' + ident)
                     elif (item is not None and item.get('status') == 'pending'
                           and item.get('blocks_plan') is False
-                          and not has_new_source(item.get('detail_source'), old.get('detail_source'))):
+                          and (not has_new_source(item.get('detail_source'), old.get('detail_source'))
+                               or item.get('deferral_basis') not in ('user_limit', 'no_current_dependency'))):
                         errors.append('deferring a pending decision requires supporting evidence: ' + ident)
                 continue
             if group == 'decisions' and old.get('status') not in ('decided', 'delegated', 'excluded'):
@@ -1924,6 +1996,85 @@ def discussion_ready(s):
             not any(decision[1] == 'pending' for decision in discussion_decisions(s).values()))
 
 
+def discussion_scope_hash(state):
+    fields = ('task_id', 'goal', 'task_intake', 'confirmed_requirements', 'decision_groups',
+              'analysis_evidence', 'discussion_scope_source')
+    scope = {key: state.get(key) for key in fields}
+    scope['decisions'] = []
+    for row in (state.get('decisions') or []):
+        if not isinstance(row, dict):
+            continue
+        decision = {key: row.get(key) for key in ('id', 'subject', 'status', 'source', 'value', 'implementation',
+                                                  'verification', 'depends_on', 'business_context', 'detail_source',
+                                                  'nonblocking_reason', 'deferral_basis')}
+        decision['blocks_plan'] = row.get('blocks_plan', True)
+        scope['decisions'].append(decision)
+    return authorization_hash(scope)
+
+
+def has_discussion_coverage(state):
+    review = state.get('discussion_coverage')
+    return (state.get('coverage_checked') is True and isinstance(review, dict)
+            and review.get('scope_sha256') == discussion_scope_hash(state)
+            and nonempty_text(review.get('source'))
+            and nonempty_text(review.get('findings')))
+
+
+def nonempty_text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def discussion_report_hash(state):
+    return authorization_hash([state.get(key) for key in
+                               ('task_id', 'discussion_report_source', 'discussion_report_result')])
+
+
+def discussion_report_delivery_history(previous, current):
+    history = previous.get('discussion_report_delivery_history', {})
+    history = dict(history) if isinstance(history, dict) else {}
+    old_source = previous.get('discussion_report_delivery_source')
+    if nonempty_text(old_source):
+        old_hash = discussion_report_hash(previous)
+        if (old_hash != discussion_report_hash(current) or
+                old_source != current.get('discussion_report_delivery_source')):
+            history.setdefault(old_source, old_hash)
+    return history
+
+
+def has_discussion_report_delivery(state):
+    return (nonempty_text(state.get('discussion_report_delivery_source'))
+            and nonempty_text(state.get('discussion_report_source'))
+            and nonempty_text(state.get('discussion_report_result'))
+            and state.get('discussion_report_delivery_sha256') == discussion_report_hash(state))
+
+
+def current_discussion_report(state):
+    return (state.get('phase') == 'discussion' and nonempty_text(state.get('discussion_report_source'))
+            and not has_discussion_report_delivery(state))
+
+
+def corrects_discussion_pause(previous, current):
+    correction = current.get('discussion_pause_correction')
+    return (previous.get('phase') == current.get('phase') == 'discussion'
+            and previous.get('status') == 'paused' and current.get('status') == 'continue'
+            and isinstance(correction, dict) and nonempty_text(correction.get('reason'))
+            and nonempty_text(correction.get('source'))
+            and correction.get('source') == previous.get('discussion_question_waiver_source')
+            and not current.get('discussion_question_waiver_source'))
+
+
+def discussion_review_context(state):
+    fields = ('phase', 'status', 'next_action', 'wait_evidence', 'wait_reason', 'wait_decision_id',
+              'discussion_report_source', 'discussion_report_result', 'discussion_report_dependency_id',
+              'discussion_report_delivery_source', 'discussion_report_delivery_sha256',
+              'discussion_question_waiver_source', 'discussion_pause_scope', 'discussion_pause_correction',
+              'operations', 'interruptions', 'discussion_coverage', 'discussion_closure_question_source',
+              'discussion_closure_source', 'plan_request_source', 'read_only_scope', 'plan', 'goals')
+    questions = [(row.get('id'), row.get('question')) for row in (state.get('decisions') or [])
+                 if isinstance(row, dict) and row.get('status') == 'pending']
+    return authorization_hash([discussion_scope_hash(state), questions, *(state.get(field) for field in fields)])
+
+
 def validate_decision_groups(groups, decisions):
     if not isinstance(groups, list):
         return ['decision_groups must be an ordered list']
@@ -1954,15 +2105,23 @@ def ready_discussion_questions(state):
     decisions = state.get('decisions', [])
     by_id = {row['id']: row for row in decisions}
     confirmed = {row['id'] for row in state.get('confirmed_requirements', [])}
-    needed = [row['id'] for row in decisions
-              if row['status'] == 'pending' and row.get('blocks_plan') is not False]
     group_order = {}
-    for group in state.get('decision_groups', []):
-        earlier = [ident for ident in group['items'] if ident in needed]
-        if earlier:
-            needed = earlier
-            group_order = {ident: index for index, ident in enumerate(earlier)}
-            break
+    if current_discussion_report(state):
+        dependency = state.get('discussion_report_dependency_id')
+        if dependency is None:
+            return []
+        if not nonempty_text(dependency) or dependency not in by_id or by_id[dependency]['status'] != 'pending':
+            raise ValueError('report dependency must be a pending decision')
+        needed = [dependency]
+    else:
+        needed = [row['id'] for row in decisions
+                  if row['status'] == 'pending' and row.get('blocks_plan') is not False]
+        for group in state.get('decision_groups', []):
+            earlier = [ident for ident in group['items'] if ident in needed]
+            if earlier:
+                needed = earlier
+                group_order = {ident: index for index, ident in enumerate(earlier)}
+                break
     visited, ready = set(), set()
     while needed:
         ident = needed.pop()
@@ -2019,7 +2178,7 @@ def missing_goal_presentation(s):
     )
 
 
-def route(s):
+def route(s, *, historical_view=False):
     """Return the next required category based on supplied facts, not model prose."""
     errors = validate(s)
     frames = s.get('interruptions', []) if isinstance(s, dict) else []
@@ -2070,6 +2229,9 @@ def route(s):
         return {'action': 'paused', 'reason': s.get('wait_reason'), 'errors': errors}
     if errors:
         return {'action': 'repair_state', 'errors': errors}
+    if current_discussion_report(s) and s.get('discussion_report_delivery_source'):
+        return {'action': 'repair_state', 'discussion_report_sha256': discussion_report_hash(s),
+                'errors': ['bind the verified delivery to this report or clear the unverified delivery source']}
     status = s['status']
     independent = s.get('independent_action')
     if (status == 'blocked' and isinstance(independent, str) and independent.strip() and
@@ -2149,13 +2311,32 @@ def route(s):
             return {'action': 'steps_complete', 'next_action': '必须进入验证与审查'}
         return {'action': 'continue_local', 'next_action': s['next_action']}
     if s['phase'] in ('discussion', 'planning', 'goals'):
-        if not s['coverage_checked']:
+        discussion = s['phase'] == 'discussion'
+        reporting = discussion and nonempty_text(s.get('discussion_report_source'))
+        if current_discussion_report(s):
+            if nonempty_text(s.get('discussion_report_result')):
+                return {'action': 'discussion_report', 'next_action': s['next_action'],
+                        'discussion_report_sha256': discussion_report_hash(s)}
+            if independent_action_allowed(s):
+                return {'action': 'continue_local', 'next_action': s['independent_action']}
+            dependency_id = s.get('discussion_report_dependency_id')
+            if dependency_id is None:
+                return {'action': 'continue_analysis', 'next_action': s['next_action']}
+            try:
+                dependency = next(iter(ready_discussion_questions(s)), None)
+            except ValueError as exc:
+                return {'action': 'repair_state', 'errors': [str(exc)]}
+            if dependency is None:
+                return {'action': 'repair_state', 'errors': ['report dependency has no ready pending decision']}
+            return {'action': 'resolve_pending', 'next_action': dependency.get('question') or dependency['subject'],
+                    'decision_id': dependency['id']}
+        if not discussion and not s['coverage_checked']:
             action = pending_plan_request_action(s)
             if action:
                 return {'action': action}
             return {'action': 'check_coverage'}
         if any(i.get('status') == 'pending' and i.get('blocks_plan', True) is not False for i in s['decisions']):
-            action = pending_plan_request_action(s)
+            action = None if reporting else pending_plan_request_action(s)
             if action:
                 return {'action': action}
             if s.get('decision_groups'):
@@ -2169,8 +2350,18 @@ def route(s):
                 return {'action': 'resolve_pending', 'next_action': row.get('question') or row['subject'],
                         'decision_id': row['id']}
             return {'action': 'resolve_pending', 'next_action': s['next_action']}
-        if missing_goal_presentation(s):
+        if reporting:
+            return {'action': 'continue_current_phase', 'next_action': s['next_action']}
+        if s['coverage_checked'] and missing_goal_presentation(s):
             return {'action': 'present_plan'}
+        new_closure = discussion and not discussion_transition_confirmed(s) and s.get('plan_required', True)
+        stale_review = isinstance(s.get('discussion_coverage'), dict) and not has_discussion_coverage(s)
+        if (not s['coverage_checked'] or (new_closure and not historical_view and not has_discussion_coverage(s))
+                or (stale_review and not historical_view and not s['plan']['presented'])):
+            action = pending_plan_request_action(s)
+            if action:
+                return {'action': action}
+            return {'action': 'check_coverage', 'coverage_scope_sha256': discussion_scope_hash(s)}
         if s.get('plan_required', True) and (s['phase'] == 'discussion' or not s['plan']['presented']):
             return {'action': ('present_plan' if discussion_transition_confirmed(s)
                                else 'request_plan_transition')}
@@ -2340,6 +2531,21 @@ def review_matches_draft(reply, review):
             and review.get('reviewed_reply_sha256') == hashlib.sha256(reply.encode('utf-8')).hexdigest())
 
 
+def discussion_reviewer_errors(state, review):
+    reviewer = state.get('discussion_reviewer')
+    if not isinstance(reviewer, dict) or not isinstance(review, dict):
+        return []
+    if review.get('reviewed_context_sha256') != discussion_review_context(state):
+        return ['discussion reviewer must address the current state and next action']
+    if review.get('reviewer') == 'independent':
+        if (review.get('agent_id') != reviewer.get('agent_id')
+                or review.get('authorization_source') != reviewer.get('authorization_source')):
+            return ['discussion review must identify the assigned agent and its authorization']
+    elif not nonempty_text(review.get('fallback_evidence')):
+        return ['document why the assigned discussion reviewer could not review this action']
+    return []
+
+
 def validate_plan_final(state, reply, payload, routed):
     explicit = payload.get('formal_plan') is True or 'plan_coverage' in payload
     phase = state.get('phase') if isinstance(state, dict) else None
@@ -2375,6 +2581,8 @@ def validate_plan_final(state, reply, payload, routed):
     requirements = payload.get('plan_coverage')
     review = payload.get('semantic_review')
     errors = validate_plan_coverage(requirements)
+    if action == 'present_plan' and not state['plan']['presented']:
+        errors.extend(discussion_reviewer_errors(state, review))
     if not review_matches_draft(reply, review):
         return errors + ['formal plan review must bind the complete reply']
     return errors + validate_semantic_review(
@@ -2421,6 +2629,19 @@ def question_basis_errors(basis):
             ('unresolved_requirement', 'conflicting_sources', 'requested_change')
             or not isinstance(trigger.get('source'), str) or not trigger['source'].strip()):
         return ['question_basis requires a decision_trigger supported by unresolved requirement, conflicting sources, or requested change']
+    if trigger['kind'] == 'conflicting_sources':
+        references = trigger.get('conflict_sources')
+        if (not isinstance(references, list) or len(references) != 2
+                or any(not nonempty_text(source) for source in references)
+                or references[0].strip() == references[1].strip()):
+            return ['question_basis conflict requires two distinct directly applicable source references']
+    if 'evidence' in observed:
+        evidence = observed['evidence']
+        if (not isinstance(evidence, dict) or evidence.get('kind') not in ('tool', 'user_record')
+                or not nonempty_text(evidence.get('source')) or not nonempty_text(observed.get('result'))
+                or 'implementation' in observed):
+            return ['question_basis observed evidence requires an actual tool or user record and its result']
+        return []
     implementation = observed.get('implementation')
     if not isinstance(implementation, dict):
         return ['question_basis requires a direct implementation reference or reason it is unavailable or inapplicable']
@@ -2435,7 +2656,7 @@ def question_basis_errors(basis):
     if implementation_kind not in ('implemented', 'incomplete', 'reference'):
         return ['question_basis implementation kind must be implemented, incomplete, or reference']
     if trigger['kind'] == 'unresolved_requirement':
-        if implementation_kind == 'implemented':
+        if implementation_kind == 'implemented' and not nonempty_text(trigger.get('open_choice_source')):
             return ['question_basis current implementation does not establish a new choice; carry the observed result forward and ask the next unresolved item unless a source conflicts on the same behavior or explicitly requests changing it']
         if implementation_kind == 'incomplete':
             if not has_new_source(observed.get('gap'), observed['result'], normalize_spacing=True):
@@ -2489,6 +2710,7 @@ def validate_semantic_review(review, kind, decision_id=None, extra_checks=()):
         'plan_transition': TRANSITION_REVIEW_CHECKS,
         'waived': WAIVER_REVIEW_CHECKS,
         'tool_wait': TOOL_WAIT_REVIEW_CHECKS,
+        'discussion_report': ('result_delivered', 'stage_limit_preserved', 'no_available_work', 'no_user_question'),
     }.get(kind, ())
     for name in dict.fromkeys((*required, *extra_checks)):
         if checks.get(name) is not True:
@@ -2761,14 +2983,15 @@ def validate_discussion_final(s, reply, handoff, recorded_graph=None, *, verifie
             isinstance(operation, dict) and operation.get('blocks_next') is True and
             operation.get('status') == 'failed' for operation in s.get('operations', []))):
         return ['discussion final blocked by unresolved operation: ' + ', '.join(blocking_operations)]
-    if kind not in ('decision', 'plan_transition', 'waived', 'tool_wait'):
-        return ['discussion_handoff.kind must be decision, plan_transition, waived, or tool_wait']
+    if kind not in ('decision', 'plan_transition', 'waived', 'tool_wait', 'discussion_report'):
+        return ['discussion_handoff.kind must be decision, plan_transition, waived, tool_wait, or discussion_report']
     waiver = s.get('discussion_question_waiver_source')
     routed = route(s)
     route_action = routed.get('action')
     extra_review_checks = (
         ('incomplete_plan_delivered',)
         if (kind == 'decision' and s.get('plan_requested') is True and
+            not s.get('discussion_report_source') and
             not (isinstance(s.get('plan'), dict) and s['plan'].get('presented') is True))
         else ()
     )
@@ -2782,17 +3005,30 @@ def validate_discussion_final(s, reply, handoff, recorded_graph=None, *, verifie
         handoff.get('semantic_review'), kind, handoff.get('decision_id'),
         extra_checks=extra_review_checks,
     )
+    review_errors.extend(discussion_reviewer_errors(s, handoff.get('semantic_review')))
+    if kind == 'discussion_report':
+        if route_action != 'discussion_report':
+            return review_errors + ['discussion report requires a current scoped result ready for delivery']
+        return review_errors
     if kind == 'tool_wait':
         if s.get('status') != 'wait_tool' or routed.get('action') != 'wait_tool':
             return review_errors + ['discussion tool wait requires the current wait_tool route']
-        if any(isinstance(item, dict) and item.get('status') == 'pending' and
-               item.get('blocks_plan', True) is not False for item in s.get('decisions', [])):
+        reporting = current_discussion_report(s)
+        if reporting:
+            try:
+                if s.get('discussion_report_result') or ready_discussion_questions(s):
+                    review_errors.append('discussion report tool wait cannot bypass available report work')
+            except ValueError as exc:
+                review_errors.append(str(exc))
+            if not wait_has_current_dependency(s, previous, 'discussion_report_source'):
+                review_errors.append('discussion report tool wait requires a current observed report dependency')
+        elif any(isinstance(item, dict) and item.get('status') == 'pending' and
+                 item.get('blocks_plan', True) is not False for item in s.get('decisions', [])):
             review_errors.append('discussion tool wait cannot bypass pending decisions')
-        needs_plan_draft = pending_plan_request_action(s) and not plan_wait_has_current_dependency(s, previous)
+        needs_plan_draft = (not reporting and pending_plan_request_action(s)
+                            and not wait_has_current_dependency(s, previous, 'plan_request_source'))
         if routed.get('independent_action') or routed.get('independent_checks') or needs_plan_draft:
             review_errors.append('discussion tool wait cannot bypass available work or a pending plan request')
-        if s.get('coverage_checked') is not True:
-            review_errors.append('discussion final requires coverage_checked before handoff')
         return review_errors
     if kind == 'waived':
         if not isinstance(waiver, str) or not waiver.strip():
@@ -2801,13 +3037,14 @@ def validate_discussion_final(s, reply, handoff, recorded_graph=None, *, verifie
             return ['discussion question waiver only applies to pause or completed task']
         if route_action != s['status']:
             review_errors.append('discussion question waiver conflicts with next action: ' + str(route_action))
+        if (s.get('status') == 'paused' and isinstance(previous, dict) and previous.get('status') != 'paused'
+                and s.get('discussion_pause_scope') != 'discussion'):
+            review_errors.append('waived cannot convert a limit on one action into discussion pause')
         return review_errors
     if s.get('status') in ('paused', 'complete'):
         return ['discussion final while paused or complete requires handoff kind waived']
 
     errors = list(review_errors)
-    if s.get('coverage_checked') is not True:
-        errors.append('discussion final requires coverage_checked before handoff')
     if route_action == 'present_incomplete_plan':
         plan = s.get('plan')
         if not isinstance(plan, dict) or plan.get('draft_presented') is not True:
@@ -2819,7 +3056,7 @@ def validate_discussion_final(s, reply, handoff, recorded_graph=None, *, verifie
                if isinstance(item, dict) and item.get('status') == 'pending'
                and item.get('blocks_plan', True) is not False]
     if kind == 'decision':
-        if not pending:
+        if not pending and not current_discussion_report(s):
             errors.append('discussion decision handoff requires a blocking pending decision')
         if route_action not in ('resolve_pending', 'present_incomplete_plan', 'wait_user', 'wait_tool', 'blocked'):
             errors.append('discussion decision handoff conflicts with next action: ' + str(route_action))
@@ -2841,6 +3078,11 @@ def validate_discussion_final(s, reply, handoff, recorded_graph=None, *, verifie
         if pending:
             errors.append('discussion plan transition cannot bypass pending decisions')
         waiting_for_answer = route_action == 'wait_user' and discussion_transition_waiting(s)
+        if not has_discussion_coverage(s):
+            if not waiting_for_answer:
+                errors.append('new discussion closure requires a current coverage review grounded in the original scope')
+            elif isinstance(s.get('discussion_coverage'), dict):
+                errors.append('discussion transition must be reconfirmed after a material change')
         if not waiting_for_answer:
             errors.extend(validate_closure_reply(reply, handoff, s, recorded_graph,
                                                  verified_sources=verified_sources, recorded_table=recorded_table))
@@ -2860,7 +3102,7 @@ STATE_REPAIR_HINTS = {
     'question_basis current implementation does not establish a new choice; carry the observed result forward and ask the next unresolved item unless a source conflicts on the same behavior or explicitly requests changing it': (
         'discussion_handoff.semantic_review.question_basis',
         '保留已观察到的行为。没有新的同入口直接证据，禁止把拟新增功能改成观察范围或改报实现不可用后重问同一个取舍。'
-        '有可验收的本期做法时，额外增强保留为非阻塞。再核对同组真正未决项，无待决则走收口。'),
+        '有可验收的本期做法时，额外增强保留为非阻塞。仍有实际交付取舍要引用现行开放条件。再核对同组和原始目标，可查缺口继续查。'),
     'question_basis incomplete implementation requires a direct quote of the same-entry requirement not met': (
         'discussion_handoff.semantic_review.question_basis.observed_behavior.gap_requirement',
         '先指出按现有路径运行会违反哪条针对同一入口和状态的验收。引用该条要求的原文和定位，或用户明确要求的原话。'
@@ -2893,7 +3135,7 @@ STATE_REPAIR_HINTS = {
     'wait_user requires reference to already presented question': (
         'wait_evidence', '必须引用已经实际发出的那道待答问题。拟发问题必须先走提问交接，禁止在问题发出前记为等待用户。'),
     'resuming paused task requires source': (
-        'resume_source', '必须核对用户是否明确恢复当前任务。已明确恢复时必须引用该消息。只有反馈或插问时，必须保持原任务暂停。'),
+        'resume_source', '先核对原话是否确实暂停讨论。若仅限制收口或执行，引用原暂停来源和误判原因纠正状态，无须向用户索取恢复。真实暂停才核对实际恢复指令。'),
     'changed goal tracking requires a new confirmation source': (
         'goal_tracking_confirmation_source', '必须核对当前目标跟踪方式是否实际变更。未变时必须沿用有效设置。'
         '确实改用降级方式时，必须先取得并引用对应确认。'),
@@ -3082,7 +3324,9 @@ def intake(payload):
     from discussion_record import generate_graph
     return {'action': 'initialize_record', 'state': state,
             'task_tree': generate_graph('flowchart TD', state, 'intake', None),
-            'instruction': '同一轮先创建或续用唯一任务摘要，读回任务树和未决项后继续分析。'
+            'instruction': '先把实际目标问句与完整用户答复对回。查证许可、暂停计划或局部确认都不能代替总体目标认可。'
+                           '确已认可时，同轮创建或续用唯一任务摘要，读回任务树。'
+                           '材料可独立调查且影响交付时，优先评估已获准的只读分工和讨论审查。'
                            '限制写入时在对话中保留返回的状态及树，按同一规则继续。'}
 
 
@@ -3396,10 +3640,16 @@ def main():
             result['instruction'] = USER_REQUESTED_COMPLETION_GUIDANCE
         elif result.get('action') in GUIDANCE:
             result['instruction'] = GUIDANCE[result['action']]
+        if args.mode == 'next' and not errors and state.get('phase') in ('discussion', 'planning'):
+            result.setdefault('coverage_scope_sha256', discussion_scope_hash(state))
+            if state.get('discussion_reviewer'):
+                result['review_context_sha256'] = discussion_review_context(state)
         if args.mode == 'final':
             result['scope'] = 'structure_and_changes_and_reply' if previous is not None else 'structure_and_reply'
             if result['ok']:
                 result['draft_reply'] = draft_reply
+                if routed.get('action') == 'discussion_report':
+                    result['discussion_report_sha256'] = routed['discussion_report_sha256']
         else:
             result['scope'] = 'structure_and_changes' if previous is not None else 'structure_only'
         add_error_diagnostics(result, state, previous)

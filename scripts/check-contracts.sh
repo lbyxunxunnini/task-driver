@@ -49,7 +49,7 @@ check_patterns SKILL.md '^## 状态与主控职责' '^## 阶段转换' '^## 展�
   '^## 确认与授权' '^## 完成门槛' '必须复用有效且未变化的决定和完整授权' \
   '链接不是递归加载指令' '动作前必须核对条件' '动作后必须用实际结果更新步骤' \
   '同一场景必须先交付有依据的建议' \
-  '^## 接到任务后的第一步' '先确认目标理解' '理解获认可后' '整体思路.*全部待决项' '按依赖与影响只问当前一项' \
+  '^## 接到任务后的第一步' '先确认目标理解' '理解获认可后' '整体思路.*全部待决项' '当前确需用户决定时，按依赖与影响只问当前一项' \
   '必须实际询问用户是否结束讨论' '必须停在讨论阶段，等待用户答复' '必须取得用户对该收口问题的明确肯定答复' \
   '正式计划与验收目标必须同轮展示' '等待用户调整限定' \
   '讨论中的局部请求完成后' '仅有阶段标记、总结或继续的承诺不算续接' '必须调用\[轻量检查\]' \
@@ -125,7 +125,7 @@ check_patterns references/workflow-control.md 'interruptions' 'reconcile_interru
 check_patterns references/workflow-control.md 'continue_analysis' 'local_only_read_only' \
   '^### 首次从讨论转入计划' '^## 讨论最终回复' 'discussion_closure_question_source' \
   '^### 首次执行的确认顺序' '禁止用同一个当前状态填写'
-check_patterns references/subagents.md 'App、H5 任务由主控分支实施' '独立复核开关仅控制收尾审查' '^## 只读检查代理' '^## 提问语义复核代理' '禁止静默省略或冒称已检查' \
+check_patterns references/subagents.md 'App、H5 任务由主控分支实施' '独立复核开关仅控制收尾审查' '^## 只读检查代理' '^## 讨论审查员' '禁止静默省略或冒称已检查' \
   '禁止把增加次数当成授权' '与主控使用同一模型时仍可能有共同偏差' '计数的限制必须遵守\[进度锚点规则\]' '明确委托模型决定调查代理' \
   'reviewer: independent' 'reviewer: main'
 check_patterns references/review.md '用于执行途中的只读路线复查'
@@ -148,6 +148,10 @@ check_patterns tests/dialogue-contracts/discussion-transition.md '最终提问�
   '最后一条实质内容不再是问题' '用户明确暂停或任务已经结束' \
   '`discussion_handoff` 使用 `decision`' '`discussion_handoff` 使用 `plan_transition`' \
   'semantic_review' '不是唯一合法措辞' '方案 A 值得做' '评价不等于选择'
+check_patterns references/workflow-control.md 'coverage_scope_sha256' 'discussion_pause_correction' \
+  'discussion_report_source' 'reviewed_context_sha256'
+check_patterns tests/dialogue-contracts/subagent-scheduling.md '固定讨论审查员' '过期同意' '串行交给 B' '启动回执应晚于 A'
+check_patterns references/subagents.md '开始分析时先识别' '串行交接由主控传给下一位' '前序实际结论与来源'
 check_patterns tests/dialogue-contracts/acceptance-goal-discussion.md 'evidence_map' \
   'evidence_map 证据' 'superseded' 'completion_basis:user_requested' 'completion_report' 'unverified_goals'
 check_patterns tests/dialogue-contracts/end-to-end-small-case.md 'evidence_map'
