@@ -181,7 +181,7 @@ python3 /absolute/path/task-driver/scripts/workflow_control.py next \
 
 ### 首次执行的确认顺序
 
-计划与验收目标已实际展示且内容确认齐备时，`next` 返回 `authorization_missing` 和 `authorization_options`。两项都缺时展示三个实际可选方向，只缺开工或复核时只询问该项。选项可依语义自然表述。将本轮 `draft_reply` 和顶层 `semantic_review` 传给 `final`，复核 `target:authorization_options`、`authorization_options` 与 `next` 返回的选项清单一致，以及 `checks.options_match_text` 和 `checks.authorization_boundary_preserved`。仅在适用规则强制独审且仍缺复核选择时，核对正文已说明缺少独审证据只能交付阶段结果，再填写 `checks.required_review_completion_limit`。强制独审的规则来源、执行范围与实际独立审查证据继续按原门槛登记。
+计划与验收目标已实际展示且内容确认齐备时，`next` 返回 `authorization_missing` 和 `authorization_options`。两项都缺时展示三个实际可选方向，只缺开工或复核时只询问该项。复核待发选项时，确认开工项覆盖完整计划直至交付。采用宿主目标时必须明示复用或创建目标；已有有效降级确认时按实际跟踪方式展示。只补复核设置时沿用原执行授权。将本轮 `draft_reply` 和顶层 `semantic_review` 传给 `final`，复核 `target:authorization_options`、`authorization_options` 与 `next` 返回的选项清单一致，以及 `checks.options_match_text` 和 `checks.authorization_boundary_preserved`。仅在适用规则强制独审且仍缺复核选择时，核对正文已说明缺少独审证据只能交付阶段结果，再填写 `checks.required_review_completion_limit`。强制独审的规则来源、执行范围与实际独立审查证据继续按原门槛登记。
 
 首次 `begin` 必须提供 `authorization_evidence`，以 `execution` 和 `subagents` 为键。每项填写 `source`（与对应 `gates` 一致的实际用户消息定位）、`answer`（完整用户回应）及模型根据上下文判定的 `decision`。明确授权当前展示版本且允许现在开工时，`execution.decision` 填 `start`，复核分别用 `enabled`、`disabled` 或 `delegated`。用户用数字回答时回查实际已发选项和附加条件后按同样方式判断。只回答一项时继续询问仍缺的决定，两项确实来自同一答复时引用同一来源和完整原话。首次与续签均核对同样的证据字段。旧快照可指向已有且仍适用的原问答，缺字段从原问答补齐。只有实际证据不足时才补问缺项。
 
@@ -239,7 +239,7 @@ python3 /absolute/path/task-driver/scripts/workflow_control.py next \
 
 ## 受阻状态报告
 
-讨论中 `next` 返回 `blocked`，且客观条件使本轮无法再调查、交付或取得有用的用户决定时，按[记录规则](state-recovery.md#变化与保存时机)在原任务摘要保存阻塞原因、当前阶段、恢复条件和下次先查的事项。已有生成记录且生成入口无法接收当前状态时，沿用[已有记录的人工续接](state-recovery.md#单一记录与生成视图)。无摘要写入许可时在对话内保留。保留未决事项、授权及原操作标识，直接报告阻塞并结束本轮，无需调用 `final`、追问或更改阶段。下次续接时按[中断恢复](state-recovery.md#中断恢复)读取原记录并重新核实条件。
+讨论中 `next` 返回 `blocked`，且客观条件使本轮无法再调查、交付或取得有用的用户决定时，按[记录规则](state-recovery.md#变化与保存时机)在原任务摘要保存阻塞原因、当前阶段、恢复条件和下次先查的事项。已有生成记录且生成入口无法接收当前状态时，沿用[已有记录的人工续接](state-recovery.md#单一记录与生成视图)。无摘要写入许可时在对话内保留。保留未决事项、授权及原操作标识，首次阻塞或情况有实质变化时直接报告，无需调用 `final`、追问或更改阶段。下次续接时按[中断恢复](state-recovery.md#中断恢复)读取原记录并重新核实条件。
 
 ## 讨论最终回复
 

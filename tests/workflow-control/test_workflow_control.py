@@ -800,6 +800,21 @@ class ControlTests(unittest.TestCase):
         self.assertEqual([], controller.validate_plan_final(mandatory, reply, {'semantic_review': review}, routed))
         self.assertNotIn('authorization_missing', controller.route(dict(current, scope_limited=True)))
 
+    def test_execution_options_use_confirmed_tracking_without_changing_review_only_choice(self):
+        for mode in ('plan', 'conversation'):
+            tracking = dict(goal_tracking_mode=mode, goal_tracking_source='宿主能力查询回执',
+                            goal_tracking_confirmation_source='用户同意本轮编号跟踪',
+                            goal_tracking_fallback_reason='宿主无目标工具',
+                            goal_tracking_fallback_evidence='工具清单回执',
+                            goals={'local_goal_id': 'G-local'})
+            for missing in [('execution',), ('execution', 'subagents')]:
+                choices = controller.authorization_options(tracking, missing)
+                self.assertTrue(all('按已确认方式跟踪目标' in choice for choice in choices[:-1]))
+                host = controller.authorization_options({}, missing)
+                self.assertTrue(all('复用或创建任务目标' in choice for choice in host[:-1]))
+            self.assertEqual(['开启独立复审', '不开启独立复审'],
+                             controller.authorization_options(tracking, ('subagents',)))
+
     def test_authorization_evidence_distinguishes_start_review_and_combined_option(self):
         checkpoint = {'gates': {'execution': '用户答复 A', 'subagents': '用户答复 A'},
                       'execution_scope': {'subagent_policy': {'execution': 'disabled', 'review': 'enabled'}}}

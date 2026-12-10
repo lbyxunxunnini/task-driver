@@ -26,11 +26,6 @@ GOAL_TRACKING_MODES = {'host', 'plan', 'conversation', 'unavailable'}
 GOAL_TRACKING_FALLBACK_MODES = {'plan', 'conversation'}
 STEP_STATUSES = {'pending', 'in_progress', 'done', 'blocked'}
 AUTHORIZATION_GATES = ('execution', 'subagents')
-AUTHORIZATION_OPTIONS = {
-    ('execution', 'subagents'): ('执行，开启独立复审', '执行，不开启独立复审', '不执行，继续讨论'),
-    ('execution',): ('授权执行', '暂不执行'),
-    ('subagents',): ('开启独立复审', '不开启独立复审'),
-}
 GUIDANCE = {
     'present_incomplete_plan': (
         '必须先读取或复用本 skill 的 references/planning.md、references/goals.md 及 references/templates.md 的目标草案章节，'
@@ -680,6 +675,19 @@ def validate_goal_tracking(s, allow_superseded=False):
     elif mode == 'unavailable':
         errors.append('unavailable goal tracking cannot enter execution')
     return errors
+
+
+def authorization_options(state, missing):
+    if 'execution' not in missing:
+        return ['开启独立复审', '不开启独立复审'] if 'subagents' in missing else []
+
+    tracking = '复用或创建任务目标'
+    if state.get('goal_tracking_mode') in ('plan', 'conversation') and not validate_goal_tracking(state):
+        tracking = '按已确认方式跟踪目标'
+    execute = f'执行完整计划至交付，{tracking}'
+    if 'subagents' in missing:
+        return [f'{execute}，开启独立复审', f'{execute}，不开启独立复审', '不执行，继续讨论']
+    return [execute, '暂不执行']
 
 
 def accepting_superseded(s):
@@ -2374,7 +2382,7 @@ def route(s, *, historical_view=False):
             and not any(s.get(key) for key in ('scope_limited', 'local_only', 'read_only'))):
         missing = tuple(key for key in AUTHORIZATION_GATES if not s['gates'].get(key))
         result['authorization_missing'] = list(missing)
-        result['authorization_options'] = list(AUTHORIZATION_OPTIONS.get(missing, ()))
+        result['authorization_options'] = authorization_options(s, missing)
     return result
 
 
