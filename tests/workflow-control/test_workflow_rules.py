@@ -25,7 +25,7 @@ def cli(script, *argv, payload=None, expected=0):
 
 class RuleTests(unittest.TestCase):
     def setUp(self):
-        self.args = argparse.Namespace(rules=True, rules_extra=[], rules_held=None)
+        self.args = argparse.Namespace(rules=True, rules_extra=[], rules_held=None, rules_refresh=False)
         self.doc = rules.load(self.args)
         self.text = rules.DOCUMENT.read_text(encoding='utf-8')
 
@@ -204,3 +204,49 @@ class RuleTests(unittest.TestCase):
         self.assertGreater(raw.index('"reuse":'), raw.rindex('跨轮状态核对'))
         self.assertEqual(cli(rules.__file__, 'full')['content'], self.text)
         self.assertIn('resume_point', result['content'])
+
+    def test_refresh_ignores_held_and_drops_unread_sections(self):
+        script = rules.__file__
+        groups = ['execution', 'recover']
+        expected = cli(script, *groups)
+        old = cli(script, *groups, 'intake')['reuse']
+        self.assertEqual(cli(script, *groups, '--rules-held', old)['content'], '')
+        refreshed = cli(script, *groups, '--rules-held', old, '--rules-refresh')
+        self.assertEqual(refreshed, expected)
+        self.assertEqual(refreshed['included'], refreshed['required'])
+        self.assertIn('side_effect', refreshed['content'])
+        later = cli(script, *groups, 'intake', '--rules-held', refreshed['reuse'])
+        self.assertEqual(later['included'], [3])
+        full = cli(script, 'full', '--rules-refresh', '--rules-held', old)
+        self.assertEqual(full['content'], self.text)
+        self.assertNotIn('reuse', full)
+
+    def test_refresh_alone_enables_checked_output_and_preserves_extra_groups(self):
+        args = [control.SCRIPT, 'intake', '--json', '{}']
+        self.assertEqual(cli(*args, '--rules-refresh'), cli(*args, '--rules'))
+        expected = cli(*args, '--rules', '--rules-extra', 'recover')
+        self.assertIn(5, expected['workflow_rules']['included'])
+        actual = cli(*args, '--rules-refresh', '--rules-extra', 'recover',
+                     '--rules-held', expected['workflow_rules']['reuse'])
+        self.assertEqual(actual, expected)
+
+    def test_record_refresh_preserves_inspection_and_summary(self):
+        case = records.DiscussionRecordTests()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        args = [records.record.__file__, 'inspect', '--project', str(case.root),
+                '--summary', case.summary.name]
+        before = case.summary.read_bytes()
+        expected = cli(*args, '--rules')
+        token = expected['workflow_rules']['reuse']
+        self.assertTrue(expected['workflow_rules']['content'])
+        self.assertEqual(cli(*args, '--rules-held', token, '--rules-refresh'), expected)
+        self.assertEqual(case.summary.read_bytes(), before)
+
+    def test_refresh_mixed_event_example(self):
+        groups = ['discussion', 'recover', 'interrupt', 'operation']
+        first = cli(rules.__file__, *groups, '--rules-refresh')
+        self.assertTrue({5, 12, 15, 16} <= set(first['included']))
+        again = cli(rules.__file__, 'discussion', 'recover', '--rules-held', first['reuse'],
+                    '--rules-refresh', '--rules-extra', 'interrupt', '--rules-extra', 'operation')
+        self.assertEqual(again, first)

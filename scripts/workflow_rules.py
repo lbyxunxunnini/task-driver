@@ -96,12 +96,14 @@ def select(mode, result, state):
 
 def add_options(parser):
     parser.add_argument('--rules', action='store_true', help='Append applicable workflow text')
+    parser.add_argument('--rules-refresh', action='store_true',
+                        help='Return applicable text without reusing any --rules-held sections')
     parser.add_argument('--rules-held', help='Reuse only fully retained text from this context')
     parser.add_argument('--rules-extra', action='append', default=[], choices=sorted(GROUPS))
 
 
 def load(args):
-    if not (args.rules or args.rules_held or args.rules_extra):
+    if not (args.rules or args.rules_held or args.rules_extra or args.rules_refresh):
         return None
     text = DOCUMENT.read_text(encoding='utf-8')
     if not text.strip():
@@ -121,7 +123,7 @@ def project(document, args, needed):
     for group in args.rules_extra:
         needed = needed | GROUPS[group]
     held = set()
-    if args.rules_held:
+    if args.rules_held and not args.rules_refresh:
         prefix, _, ids = args.rules_held.partition(':')
         if prefix == digest and set(ids.split(',')) <= {str(i) for i in ALL}:
             held = set(map(int, ids.split(',')))
