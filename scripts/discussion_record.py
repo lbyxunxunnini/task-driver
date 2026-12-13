@@ -967,8 +967,11 @@ def main():
     parser.add_argument('--source', action='append', default=[])
     parser.add_argument('--request')
     parser.add_argument('--review')
+    reader = workflow.rule_options(parser)
     args = parser.parse_args()
+    document = None
     try:
+        document = reader.load(args) if reader else None
         project = Path(args.project).resolve()
         if not project.is_dir():
             raise ValueError('project directory must exist')
@@ -998,7 +1001,7 @@ def main():
             result = finalize(project, summary, review)
     except (ValueError, KeyError, TypeError, OSError) as error:
         result = {'ok': False, 'errors': [str(error)]}
-    print(json.dumps(result, ensure_ascii=False))
+    workflow.print_result(reader, document, args, result)
     return 0 if result['ok'] else 1
 
 

@@ -3514,19 +3514,46 @@ def check_final_record(record, history=(), *, readback=None, decision_ids=(), sa
     return graph
 
 
+def rule_options(parser):
+    # Legacy invocations (including standalone copies) need no reader or document.
+    try:
+        if __package__:
+            from . import workflow_rules
+        else:
+            import workflow_rules
+    except ModuleNotFoundError as exc:
+        if exc.name not in ('workflow_rules', f'{__package__}.workflow_rules'):
+            raise
+        return None
+    workflow_rules.add_options(parser)
+    return workflow_rules
+
+
+def print_result(reader, document, args, result, state=None, previous=None, delta=False):
+    if document is not None:
+        result = reader.attach(document, args, result, state, previous, delta)
+    print(json.dumps(result, ensure_ascii=False))
+
+
 def main():
     parser = argparse.ArgumentParser(description='Inspect workflow state or use record-check --help for a summary.')
+    reader = rule_options(parser)
+    document = None
     modes = ('intake', 'check', 'next', 'begin', 'final')
     if sys.argv[1:2] == ['record-check']:
         parser.prog += ' record-check'
         for flag in ('--project', '--summary', '--turn-id', '--answer'):
             parser.add_argument(flag, required=True)
         try:
-            read_discussion_record(vars(parser.parse_args(sys.argv[2:])))
+            args = parser.parse_args(sys.argv[2:])
+            args.mode = 'record-check'
+            document = reader.load(args) if reader else None
+            read_discussion_record({k: getattr(args, k) for k in ('project', 'summary', 'turn_id', 'answer')})
         except (OSError, RuntimeError, ValueError) as exc:
-            print(json.dumps({'ok': False, 'errors': [str(exc)]}, ensure_ascii=False))
+            print_result(reader, document, args, {'ok': False, 'errors': [str(exc)]})
             return 1
-        print(json.dumps({'ok': True}))
+        result = {'ok': True}
+        print_result(reader, document, args, result)
         return 0
     parser.add_argument('mode', choices=modes)
     source = parser.add_mutually_exclusive_group(required=True)
@@ -3536,6 +3563,7 @@ def main():
     parser.add_argument('--emit-state', action='store_true', help='Include the checked current state on success')
     args = parser.parse_args()
     try:
+        document = reader.load(args) if reader else None
         if args.inline_json is not None:
             payload = json.loads(args.inline_json)
         elif args.state == '-':
@@ -3547,11 +3575,13 @@ def main():
         if args.mode == 'intake':
             if args.previous_state or args.emit_state:
                 raise ValueError('intake does not consume or emit workflow checkpoints')
-            print(json.dumps(intake(payload), ensure_ascii=False))
+            result = intake(payload)
+            print_result(reader, document, args, result)
             return 0
 
-        if (isinstance(payload, dict) and 'changes' in payload and
-                ('task_id' not in payload or 'state' in payload or 'previous' in payload)):
+        delta = (isinstance(payload, dict) and 'changes' in payload and
+                 ('task_id' not in payload or 'state' in payload or 'previous' in payload))
+        if delta:
             if 'state' in payload or (args.previous_state is not None and 'previous' in payload):
                 raise ValueError('changes require one previous state and no current state')
             if args.previous_state is not None:
@@ -3585,7 +3615,7 @@ def main():
             add_error_diagnostics(result, state, previous)
             if args.emit_state and result.get('ok'):
                 result['state'] = state
-            print(json.dumps(result, ensure_ascii=False))
+            print_result(reader, document, args, result, state, previous, delta)
             return 0 if result.get('ok') else 1
         previous_required = (
             previous is None and
@@ -3672,11 +3702,11 @@ def main():
                 kind = ('decision' if target else
                         {'request_plan_transition': 'plan_transition', 'paused': 'waived'}.get(result['action'], 'intake'))
                 result['task_tree'] = generate_graph('flowchart TD', state, kind, target)
-        print(json.dumps(result, ensure_ascii=False))
+        print_result(reader, document, args, result, state, previous, delta)
         safe_actions = ('paused', 'handle_interruption', 'wait_interruption', 'deliver_interruption_result', 'reconcile_interruption')
         return bool(errors) and result.get('action') not in safe_actions
     except (OSError, RuntimeError, ValueError, TypeError) as exc:
-        print(json.dumps({'ok': False, 'errors': [str(exc)]}, ensure_ascii=False))
+        print_result(reader, document, args, {'ok': False, 'errors': [str(exc)]})
         return 1
 
 
