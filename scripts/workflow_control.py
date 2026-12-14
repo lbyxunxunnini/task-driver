@@ -3531,7 +3531,7 @@ def rule_options(parser):
 
 def print_result(reader, document, args, result, state=None, previous=None, delta=False):
     if document is not None:
-        result = reader.attach(document, args, result, state, previous, delta)
+        result = reader.attach(document, args, result, state, previous, delta, validate_snapshot=validate)
     print(json.dumps(result, ensure_ascii=False))
 
 

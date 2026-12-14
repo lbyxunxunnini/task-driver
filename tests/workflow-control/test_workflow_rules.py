@@ -250,3 +250,159 @@ class RuleTests(unittest.TestCase):
         again = cli(rules.__file__, 'discussion', 'recover', '--rules-held', first['reuse'],
                     '--rules-refresh', '--rules-extra', 'interrupt', '--rules-extra', 'operation')
         self.assertEqual(again, first)
+
+    def test_record_repairs_keep_errors_and_never_write(self):
+        case = records.DiscussionRecordTests()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        flags = ['--project', str(case.root), '--summary', case.summary.name]
+        preview = case.prepare()
+        before = case.summary.read_bytes()
+        script = records.record.__file__
+        held = cli(script, 'inspect', *flags, '--rules')['workflow_rules']['reuse']
+        for payload, field in [
+                (dict(case.review(preview), draft_sha256='stale'), 'draft_sha256'),
+                (dict(case.review(preview), semantic_review=None), 'semantic_review')]:
+            with self.subTest(field=field):
+                args = [script, 'finalize', *flags, '--review', '-']
+                original = cli(*args, payload=payload, expected=1)
+                for extra in [['--rules-held', held], ['--rules-held', held, '--rules-refresh']]:
+                    response = cli(*args, *extra, payload=payload, expected=1)
+                    part = response.pop('workflow_rules')
+                    self.assertEqual(response, original)
+                    self.assertFalse(response['ok'])
+                    self.assertEqual(part['mode'], 'sections')
+                    self.assertIn(field, part['repair_hint'])
+                    self.assertIn(2, part['required'])
+                    if '--rules-refresh' in extra:
+                        self.assertIn('完整 `draft_reply`', part['content'])
+                    else:
+                        self.assertEqual(part['content'], '')
+                    self.assertEqual(case.summary.read_bytes(), before)
+        for request in (case.request, dict(case.request, readback='unknown')):
+            failed = cli(script, 'prepare', *flags, '--request', '-', '--rules', payload=request, expected=1)
+            self.assertEqual(failed['workflow_rules']['content'], self.text)
+        self.assertEqual(case.summary.read_bytes(), before)
+        # A changed record between preview and finalization may reflect concurrent edits.
+        review = case.review(preview)
+        case.summary.write_bytes(before + b'\n')
+        response = cli(script, 'finalize', *flags, '--review', '-', '--rules-held', held,
+                       payload=review, expected=1)
+        self.assertEqual(response['workflow_rules']['content'], self.text)
+
+    def test_begin_authorization_failure_stays_blocked(self):
+        state = control.state(phase='execution', decisions=[],
+                              plan={'presented': True, 'evidence':'计划'},
+                              goals={'presented': True, 'evidence':'目标'},
+                              gates={'plan':'确认','goals':'确认','execution':'执行许可'})
+        state['plan']['steps'][0].update(status='pending', evidence=None)
+        state['execution_begun'] = False
+        state.pop('execution_receipt', None)
+        previous = control.before_execution_confirmation(state)
+        auth = state['authorization_evidence'].copy()
+        del state['authorization_evidence']['execution']
+        payload = dict(previous=previous, state=state)
+        args = [control.SCRIPT, 'begin', '--state', '-']
+        old = cli(*args, payload=payload, expected=1)
+        result = cli(*args, '--rules', payload=payload, expected=1)
+        projected = result.pop('workflow_rules')
+        self.assertEqual(result, old)
+        self.assertNotIn('execution_receipt', result)
+        self.assertEqual(result['action'], 'repair_state')
+        self.assertIn('authorization_evidence', projected['repair_hint'])
+        self.assertIn('首次 `begin`', projected['content'])
+        for changes in ({'next_action': ''}, {'operations': False}):
+            bad = dict(payload, previous=dict(previous, **changes))
+            response = cli(*args, '--rules', payload=bad, expected=1)
+            self.assertEqual(response['workflow_rules']['mode'], 'full')
+        for evidence in ({'execution': auth['execution']}, {'unexpected': {}}):
+            invalid = dict(payload, state=dict(state, authorization_evidence=evidence))
+            failure = cli(*args, '--rules', payload=invalid, expected=1)
+            self.assertIn('authorization_evidence', failure['workflow_rules']['repair_hint'])
+            self.assertNotIn('execution_receipt', failure)
+        del state['authorization_evidence']['subagents']
+        failed = cli(*args, '--rules', payload=payload, expected=1)
+        self.assertEqual(failed['workflow_rules']['content'], self.text)
+
+    def test_goal_evidence_repair_requires_matching_goal(self):
+        state = control.state(phase='review', status='complete', execution_occurred=True, decisions=[],
+                              plan={'presented': True, 'evidence':'计划'},
+                              goals={'presented': True, 'evidence':'目标', 'evidence_map':{}},
+                              gates={'plan':'确认','goals':'确认','execution':'授权','subagents':'用户选择不开启'},
+                              completion_evidence='结果已交付')
+        previous = dict(state, status='continue')
+        previous.pop('completion_report')
+        previous.pop('completion_evidence')
+        previous['plan_requested'] = False
+        previous.pop('plan_request_source')
+        for mode in ('next', 'check'):
+            args = [control.SCRIPT, mode, '--state', '-']
+            payload = dict(previous=previous, state=state)
+            original = cli(*args, payload=payload, expected=1)
+            result = cli(*args, '--rules', payload=payload, expected=1)
+            part = result.pop('workflow_rules')
+            self.assertEqual(result, original)
+            self.assertEqual(result['errors'], ['goal evidence missing: G1'])
+            self.assertIn('evidence_map', part['repair_hint'])
+            self.assertIn('completion_basis', part['content'])
+            self.assertTrue({6, 10} <= set(part['included']))
+            invalid = dict(payload, previous=dict(previous, execution_receipt='broken'))
+            bad = cli(*args, '--rules', payload=invalid, expected=1)
+            self.assertEqual(bad['workflow_rules']['mode'], 'full')
+
+    def test_repairs_fail_closed_on_unknown_or_complex_conditions(self):
+        self.args.mode = 'next'
+        self.args.rules_held = rules.EDITION + ':1,4,7,8,9,16,17'
+        result = dict(action='repair_state', errors=['goal evidence missing: G1'])
+        state = dict(phase='review', status='complete', goals={'included':[{'id':'G1'}]})
+        old = dict(state, status='continue')
+        for failed, current in [
+                (dict(result, errors=['goal evidence missing: G2']), state),
+                (dict(result, errors=['goal evidence missing: G1 extra']), state),
+                (dict(result, errors=result['errors'] + ['unknown']), state),
+                (dict(result, original_state_errors=['unknown']), state),
+                (dict(result, action='unknown'), state),
+                (result, dict(state, phase='unknown')),
+                (result, dict(state, discussion_report_source='阶段报告')),
+                (result, dict(state, discussion_pause_correction={'source':'纠正'})),
+                (result, dict(state, interruptions=[{}])),
+                (result, dict(state, operations=[{}]))]:
+            part = rules.attach(self.doc, self.args, failed, current, old, validate_snapshot=lambda _: [])['workflow_rules']
+            self.assertEqual(part['mode'], 'full')
+            self.assertNotIn('repair_hint', part)
+        self.args.rules_extra = ['interrupt']
+        part = rules.attach(self.doc, self.args, result, state, old, validate_snapshot=lambda _: [])['workflow_rules']
+        self.assertIn(15, part['included'])
+        self.args.rules_extra = ['full']
+        part = rules.attach(self.doc, self.args, result, state, old, validate_snapshot=lambda _: [])['workflow_rules']
+        self.assertEqual(part['content'], self.text)
+        self.args.rules_extra = []
+        with patch.object(rules, 'EDITION', 'stale'):
+            part = rules.attach(rules.load(self.args), self.args, result, state, old, validate_snapshot=lambda _: [])['workflow_rules']
+        self.assertEqual(part['content'], self.text)
+        self.assertNotIn('repair_hint', part)
+
+    def test_pause_and_multiple_review_faults_keep_full_document(self):
+        case = records.DiscussionRecordTests()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        preview = case.prepare()
+        flags = ['--project', str(case.root), '--summary', case.summary.name, '--rules']
+        script = records.record.__file__
+        semantic = case.review(preview)['semantic_review']
+        for other in (None, {}, dict(semantic, status='fail'), dict(semantic, checks={}),
+                      dict(semantic, reviewer=[]), dict(semantic, target='decision')):
+            bad = dict(case.review(preview), draft_sha256='wrong', semantic_review=other)
+            failed = cli(script, 'finalize', *flags, '--review', '-', payload=bad, expected=1)
+            self.assertEqual(failed['errors'], ['review must address the complete generated draft'])
+            self.assertEqual(failed['workflow_rules']['content'], self.text)
+        ref = case.next_message(preview, 'pause', '先暂停。', dict(status='paused', wait_reason='用户暂停'))
+        case.request['patch'].update(discussion_question_waiver_source_ref=ref, discussion_pause_scope='discussion')
+        case.request['introduction'] = '已暂停。'
+        request = dict(case.request, readback='unknown')
+        failed = cli(script, 'prepare', *flags, '--request', '-', payload=request, expected=1)
+        self.assertEqual(failed['workflow_rules']['content'], self.text)
+        paused = case.prepare()
+        bad = dict(case.review(paused), draft_sha256='wrong')
+        failed = cli(script, 'finalize', *flags, '--review', '-', payload=bad, expected=1)
+        self.assertEqual(failed['workflow_rules']['content'], self.text)

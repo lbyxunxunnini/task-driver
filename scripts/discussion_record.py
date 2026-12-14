@@ -870,6 +870,13 @@ def prepare(project, summary, request):
             'review_required': True, 'note': 'Source bytes matched; origin/meaning still require review. No delivery recorded.'}
 
 
+class DraftReviewError(ValueError):
+    """Carry the already materialized snapshot for rule selection only."""
+    def __init__(self, message, state):
+        super().__init__(message)
+        self.state = state
+
+
 def finalize(project, summary, review_input):
     data = summary.read_bytes()
     text = data.decode('utf-8').replace('\r\n', '\n')
@@ -890,11 +897,21 @@ def finalize(project, summary, review_input):
     if rendered != text:
         raise ValueError('generated views do not match the canonical record')
     draft = draft_for(record, state, kind, target, rendered)
+    # Only project a routine closure error. Decision reviews may need source
+    # resolution; never resolve new references after the digest check fails.
+    simple = (kind == 'plan_transition' and 'overview' not in record
+              and not state.get('discussion_reviewer'))
     if review_input.get('draft_sha256') != digest(draft):
-        raise ValueError('review must address the complete generated draft')
+        review = review_input.get('semantic_review')
+        isolated = (simple and isinstance(review, dict) and review.get('reviewer') == 'main'
+                    and not workflow.validate_semantic_review(
+                        review, kind, extra_checks=workflow.GENERATED_RECORD_REVIEW_CHECKS))
+        raise DraftReviewError('review must address the complete generated draft',
+                               state if isolated else None)
     semantic = deepcopy(review_input.get('semantic_review'))
     if not isinstance(semantic, dict):
-        raise ValueError('caller must supply its actual semantic_review; it is never generated')
+        raise DraftReviewError('caller must supply its actual semantic_review; it is never generated',
+                               state if simple else None)
     basis = semantic.get('question_basis')
     if kind == 'decision' and isinstance(basis, dict) and 'source_ref' in basis:
         reference = basis.pop('source_ref')
@@ -970,6 +987,7 @@ def main():
     reader = workflow.rule_options(parser)
     args = parser.parse_args()
     document = None
+    review_state = None
     try:
         document = reader.load(args) if reader else None
         project = Path(args.project).resolve()
@@ -1001,7 +1019,9 @@ def main():
             result = finalize(project, summary, review)
     except (ValueError, KeyError, TypeError, OSError) as error:
         result = {'ok': False, 'errors': [str(error)]}
-    workflow.print_result(reader, document, args, result)
+        if isinstance(error, DraftReviewError):
+            review_state = error.state
+    workflow.print_result(reader, document, args, result, state=review_state)
     return 0 if result['ok'] else 1
 
 

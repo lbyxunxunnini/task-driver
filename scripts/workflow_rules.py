@@ -134,15 +134,89 @@ def project(document, args, needed):
             'reuse': digest + ':' + ','.join(map(str, sorted(held | needed)))}
 
 
-def attach(document, args, result, state=None, previous=None, delta=False):
+# Only exact validator outputs are eligible. These hints explain a failed check,
+# never a transition. Changed wording or a second diagnostic falls back to ALL.
+RECORD_REPAIRS = {
+    ('finalize', 'review must address the complete generated draft'): (
+        BASE | {2, 14}, '核对同一版 prepare 的完整正文，重新复核后使用对应 draft_sha256。禁止仅替换哈希或直接发送。'),
+    ('finalize', 'caller must supply its actual semantic_review; it is never generated'): (
+        BASE | {2, 12, 14}, '核对完整正文、实际来源与交接类型后提供真实 semantic_review，不得预填通过。'),
+}
+AUTH_ERRORS = {
+    'begin requires authorization_evidence for execution and independent review',
+    'execution requires the actual user answer and its assessed decision bound to the gate source',
+    'subagents requires the actual user answer and its assessed decision bound to the gate source',
+}
+
+
+def repair_rules(mode, result, state, previous):
+    errors = result.get('errors')
+    if (not isinstance(errors, list) or len(errors) != 1 or not isinstance(errors[0], str)
+            or result.get('original_state_errors') or result.get('ok') is True):
+        return None
+    error = errors[0]
+    if not isinstance(state, dict):
+        return None
+    if mode == 'finalize':
+        if (state.get('phase') != 'discussion' or state.get('status') != 'continue'
+                or result.get('ok') is not False or 'action' in result):
+            return None
+        snapshots = (state,)
+    elif isinstance(previous, dict):
+        snapshots = (state, previous)
+    else:
+        return None
+    for snapshot in snapshots:
+        if (snapshot.get('status') not in ('continue', 'complete') or snapshot.get('interruptions')
+                or snapshot.get('operations') or snapshot.get('branch_history')
+                or snapshot.get('resume_source') or snapshot.get('discussion_pause_scope')
+                or snapshot.get('discussion_pause_correction') or snapshot.get('discussion_report_source')):
+            return None
+    if mode == 'finalize':
+        if state.get('plan_requested'):
+            return None
+        return RECORD_REPAIRS.get((mode, error))
+    if mode == 'begin' and result.get('action') == 'repair_state' and error in AUTH_ERRORS:
+        if state.get('phase') == 'execution' and previous.get('phase') in ('planning', 'goals'):
+            return WORK, '禁止开工。按实际展示版本、用户完整答复和授权范围核对 authorization_evidence，缺少授权时不得补造。'
+    if ((mode == 'check' and result.get('ok') is False and 'action' not in result)
+            or (mode == 'next' and result.get('action') == 'repair_state')):
+        if state.get('phase') in ('execution', 'verification', 'review') and state.get('status') == 'complete':
+            goals = state.get('goals')
+            included = goals.get('included') if isinstance(goals, dict) else None
+            if isinstance(included, list):
+                for goal in included:
+                    ident = goal.get('id') if isinstance(goal, dict) else None
+                    if isinstance(ident, str) and error in ('goal evidence missing: ' + ident,
+                                                          'goal evidence requires a verified observation: ' + ident):
+                        return WORK, '按报错目标和验证模块核实当前产物的实际观察，补齐 evidence_map。缺少证据不得宣称通过。'
+    return None
+
+
+def attach(document, args, result, state=None, previous=None, delta=False, *, validate_snapshot=None):
     if document is None:
         return result
-    needed = select(args.mode, result, state)
+    repair = repair_rules(args.mode, result, state, previous)
+    if repair:
+        # Transitions do not imply a well-formed previous checkpoint. This
+        # second validation only controls the projection, never the CLI result.
+        snapshot = state if args.mode == 'finalize' else previous
+        try:
+            if validate_snapshot is None or validate_snapshot(snapshot):
+                repair = None
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+            repair = None
+    needed = repair[0] if repair else select(args.mode, result, state)
+    if repair and args.mode != 'finalize':
+        needed = needed | select('check', {}, state)
     if previous is not None:
         needed = needed | select('check', {}, previous)
     if delta or getattr(args, 'previous_state', None):
         needed = needed | GROUPS['recover']
-    return {**result, 'workflow_rules': project(document, args, needed)}
+    projection = project(document, args, needed)
+    if repair and projection['mode'] == 'sections':
+        projection['repair_hint'] = repair[1]
+    return {**result, 'workflow_rules': projection}
 
 
 if __name__ == '__main__':
