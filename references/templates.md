@@ -15,8 +15,8 @@ SKILL.md 各环节引用的展示模板，集中维护于此。
 - 当前事项及未答部分 / 下一动作 / 所缺条件：
 - 临时事项（如有）：原阶段、原状态与下一动作 / 临时请求、来源与状态 / 结果及恢复核对：
 - 四项引证：计划与目标展示 / 计划确认 / 目标确认 / 执行授权（展示和确认必须分别对应实际消息；同轮展示可共用引用）：
-- 执行入口凭据：分析/讨论闭合、编号步骤、allowed_paths/allowed_actions、实际宿主 ID 与执行中回执，或经用户确认的有效降级依据；`execution_receipt`：
-- 目标跟踪：`goal_tracking_mode` / `goal_tracking_source` / `goal_tracking_confirmation_source`；`goal_tracking_host_id` + `goal_tracking_host_receipt` + `goal_tracking_host_kind` + `goal_tracking_host_readback`（实际返回的 ID 与正文），或 `goals.local_goal_id` + 降级原因、能力证据：
+- 执行入口凭据：分析/讨论闭合、编号步骤、`allowed_paths` / `step_actions` / 授权 `source`、实际宿主 ID 与执行中回执，或无损转接记录或用户确认的降级依据；`execution_receipt`：
+- 目标跟踪：`goal_tracking_mode` / `goal_tracking_source` / `goal_tracking_confirmation_source` 或 `tracking_transfer`；`goal_tracking_host_id` + `goal_tracking_host_receipt` + `goal_tracking_host_kind` + `goal_tracking_host_readback`（实际返回的 ID 与正文），与实际读回后的 `host_review`，或 `goals.local_goal_id` + 降级原因、能力证据：
 - 暂停或等待原因 / 恢复条件 / 恢复后第一步：
 
 ## 讨论图表
@@ -42,7 +42,7 @@ SKILL.md 各环节引用的展示模板，集中维护于此。
 - [x] P{n} {完成事项} — done；实际结果及证据引用（E{n}）
 
 `plan.steps` 与记录中的 P 项必须一一对应。同一时间禁止有多项 `in_progress`，前项未完成时禁止将后项标为 done。
-进入执行时，`execution_scope.allowed_actions` 必须精确包含上面每个步骤的 `action`；只读等待动作必须另用 `read_only_scope` 记录。
+进入执行时，`execution_scope.step_actions` 对应获准的计划步骤 ID。主控核实动作含义与权限。旧范围缺映射时按原授权核对 `allowed_actions` 并填写 `actions_reviewed:true`。只读等待动作使用 `read_only_scope`。
 用户要求结束时，必须将未完成步骤逐项写入 `unverified_plan_steps`，禁止用目标证据替代步骤状态。
 
 ## 目标与证据
@@ -147,7 +147,7 @@ flowchart TD
 
 ```text
 当前有效目标：{用户当前确认的验收目标原文；已被新范围取代的旧目标必须标为 `superseded`，禁止附达成状态}
-范围与限制：{当前审查对象、授权内的核实操作、用户限制，以及影响判断的已确认业务口径、验收边界和来源；App、H5 的收尾复核只分派代码静态复审并指定代码范围，目标原文只作实现背景，不要求子代理判断实际运行或验收}。审查前必须先读取 {当前 references/review.md 的可访问位置} 的“审查发现的范围判断”和“独立复核要求”，并按其中的范围、输入检查和输出要求审查。
+范围与限制：{当前审查对象、授权内的核实操作、用户限制，以及影响判断的业务口径、验收边界、用户原始要求和后续决定的可访问出处或必要原文；App、H5 的收尾复核只分派代码静态复审并指定代码范围，目标原文只作实现背景，不要求子代理判断实际运行或验收}。审查前必须先读取 {当前 references/review.md 的可访问位置} 的“审查发现的范围判断”和“独立复核要求”，并按其中的范围、输入检查和输出要求审查。
 当前产物与客观证据：{当前版本、必要文件和原始输出；核实回归所需的改动前后证据；流程事实必须对应实际消息记录}
 本次变更（仅复审）：{本次客观差异及待核实影响；首审时禁止包含此字段}
 ```
@@ -243,10 +243,12 @@ excluded（明确排除）：
 - G1 → {关键行为的实际触发动作与可观察结果；不同来源必须紧邻对应条件}
 
 evidence_map（实际证据）：
-- 尚未取证：{}；已核实证据必须按 G1 → [{kind, source, subject, observed}] 保留；字段见取证规则，完成前必须补齐必要条件
+- 尚未取证：{}；已核实证据必须按 G1 → [{kind, source, subject, action, observed, product, result, condition_ids（多条件时）}] 保留；字段见取证规则，完成前必须补齐必要条件
 
 goal_scope_baseline：{首次送检时复制拟展示的 included/excluded，正文送达前两个 presented 均为 false；后续保留最近有效范围}
 
+current_product：{实际交付版本或运行标识}；independent_review_evidence：{开启或强制时按审查模块登记结论、覆盖与问题}
+completion_evidence：{kind, source, product，实际送达后填写}
 completion_basis：{evidence | user_requested}
 completion_request_source：{用户明确要求结束时必须填写}
 completion_report：{verified_goal_ids: [...], unverified_goal_ids: [...]}

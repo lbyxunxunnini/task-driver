@@ -7,8 +7,6 @@ by this program. The host must protect those files from the responding model.
 import argparse
 from contextlib import contextmanager
 from copy import deepcopy
-from difflib import unified_diff
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -27,14 +25,9 @@ TABLE = re.compile(r'^\| 你确认的要求 \| 当前做法或待决问题 \| �
 RESOLVED = {'decided', 'delegated', 'excluded'}
 REQUIREMENT_SOURCES = ('source_ref', 'constraint_source_ref', 'detail_source_ref')
 REPORT_FIELDS = {'discussion_report_source', 'discussion_report_delivery_source',
-                 'discussion_report_result', 'discussion_report_dependency_id', 'discussion_report_delivery_sha256'}
+                 'discussion_report_result', 'discussion_report_dependency_id', 'discussion_report_ref',
+                 'discussion_report_delivery_ref'}
 CLOSURE = '是否结束讨论并开始展示正式计划和验收目标？'
-
-
-def digest(data):
-    if isinstance(data, str):
-        data = data.encode('utf-8')
-    return hashlib.sha256(data).hexdigest()
 
 
 def local_path(project, value):
@@ -72,27 +65,15 @@ def parse_record(text):
     return record
 
 
-def source_snapshot(data, expected):
-    """Recover a registered byte snapshot when its source has only gained whole lines."""
-    if digest(data) == expected:
-        return data
-    partial = hashlib.sha256()
-    offset = 0
-    for line in data.splitlines(keepends=True):
-        body = line.rstrip(b'\r\n')
-        if body == line:
-            break
-        partial.update(body)
-        offset += len(body)
-        if partial.hexdigest() == expected:
-            return data[:offset]
-        # An existing final CR can become the first byte of a CRLF after appending.
-        for ending_index in range(len(body), len(line)):
-            partial.update(line[ending_index:ending_index + 1])
-            offset += 1
-            if partial.hexdigest() == expected:
-                return data[:offset]
-    return None
+def record_revision(record):
+    revision = record.get('record_revision', 0) if record is not None else 0
+    if type(revision) is not int or revision < 0:
+        raise ValueError('invalid record_revision')
+    return revision
+
+
+def read_revision(path):
+    return record_revision(parse_record(path.read_text(encoding='utf-8')))
 
 
 def checked_sources(project, sources, summary):
@@ -100,25 +81,23 @@ def checked_sources(project, sources, summary):
         raise ValueError('sources must be a list of original file references')
     result = {}
     for source in sources:
-        if not isinstance(source, dict) or set(source) != {'id', 'path', 'sha256'}:
-            raise ValueError('source requires id, path and sha256')
+        if not isinstance(source, dict) or not {'id', 'path'} <= source.keys():
+            raise ValueError('source requires id and path')
         ident = source['id']
         if not isinstance(ident, str) or not ident or ident in result:
             raise ValueError('source ids must be nonempty and unique')
         path = local_path(project, source['path'])
         if path == summary or not path.is_file():
             raise ValueError('source must be an original file, not the generated summary')
-        snapshot = source_snapshot(path.read_bytes(), source['sha256'])
-        if snapshot is None:
-            raise ValueError('original source changed: ' + ident)
-        result[ident] = snapshot.decode('utf-8').splitlines()
+        result[ident] = path.read_text(encoding='utf-8').splitlines()
     return result
 
 
 def excerpt(reference, sources):
     if not isinstance(reference, dict) or set(reference) != {'source_id', 'start', 'end'}:
         raise ValueError('source_ref requires source_id and inclusive start/end lines')
-    lines = sources.get(reference['source_id'])
+    ident = reference['source_id']
+    lines = sources.get(ident) if isinstance(ident, str) else None
     start, end = reference['start'], reference['end']
     if (lines is None or type(start) is not int or type(end) is not int
             or not 1 <= start <= end <= len(lines)):
@@ -142,7 +121,8 @@ def verify_resume(record, previous, previous_turn, patch, paths, sources):
     turn = record['turn']
     if 'answer' in turn:
         if (previous_turn and workflow.return_source_is_eligible(turn['id'], previous_turn['id'])
-                and patch.get('resume_source') == turn['answer']):
+                and patch.get('resume_source_id', turn['id']) == turn['id']
+                and workflow.nonempty_text(patch.get('resume_source'))):
             return True
         raise ValueError('resuming paused task requires a new user message after the pause')
     reference = patch.get('resume_source_ref')
@@ -200,9 +180,9 @@ def merge_patch(previous, patch):
     for key, value in patch.items():
         entering_discussion = (key == 'phase' and initialized and previous.get('phase') == 'analysis'
                                and value == 'discussion')
-        if key in forbidden and value != state.get(key) and not entering_discussion:
+        if key in forbidden and not entering_discussion:
             raise ValueError('discussion renderer cannot change this boundary: ' + key)
-        report_field = key.removesuffix('_ref')
+        report_field = key.removesuffix('_ref') if key.endswith('_source_ref') else key
         if report_field in REPORT_FIELDS:
             if value is None:
                 state.pop(report_field, None)
@@ -213,7 +193,7 @@ def merge_patch(previous, patch):
                 state.pop(key + '_ref', None)
             elif key.endswith('_source_ref'):
                 state.pop(report_field, None)
-        if not initialized and key.endswith('_source') and value != state.get(key):
+        if not initialized and key.endswith('_source'):
             raise ValueError('use an original *_source_ref rather than free text: ' + key)
         if key not in ('decisions', 'confirmed_requirements'):
             state[key] = deepcopy(value)
@@ -236,11 +216,9 @@ def merge_patch(previous, patch):
                 raise ValueError('supply source references; repeated source/detail text is generated')
             old = by_id.get(ident)
             if old is not None:
-                if 'subject' in update and update['subject'] != old.get('subject'):
-                    raise ValueError('an existing id must retain its subject: ' + ident)
-                if any(update.get(field, old.get(field)) != old.get(field)
-                       for field in ('value', 'status')) and not ('source_ref' in update
-                                                                 or initialized and 'source' in update):
+                if (key == 'decisions' and update.get('status', old.get('status')) in RESOLVED
+                        and update.get('status', old.get('status')) != old.get('status')
+                        and not ('source_ref' in update or initialized and 'source' in update)):
                     raise ValueError('changed decision requires an original source_ref: ' + ident)
                 for source_key in ('source', 'detail_source', 'constraint_source'):
                     if source_key in update and source_key + '_ref' not in update:
@@ -315,11 +293,7 @@ def route_record(state, decision_id=None, *, previous_id=None, legacy_order=Fals
 def saved_route(record, state):
     if 'task_intake' in state and state['phase'] == 'analysis':
         return 'intake', None, workflow.route(state)
-    view_state = state
-    if state.get('discussion_report_delivery_source') and 'discussion_report_delivery_sha256' not in state:
-        # Reproduce the old saved view; prepare and finalize still check the actual state.
-        view_state = dict(state, discussion_report_delivery_sha256=workflow.discussion_report_hash(state))
-    return route_record(view_state, record.get('decision_id'), legacy_order=record.get('view_version', 1) == 1,
+    return route_record(state, record.get('decision_id'), legacy_order=record.get('view_version', 1) == 1,
                         historical_view=True)
 
 
@@ -501,14 +475,15 @@ def render(record, state, kind, decision_id, sources):
     return text.rstrip() + '\n\n' + canonical + '\n', answer
 
 
-def changed_readback(original, saved, previous, current, target, turn, source_paths, sources):
+def changed_readback(original, saved, previous, current, target, turn, source_paths, sources, patch):
     """Return the current turn and affected fragments from the verified snapshots."""
     original = original.split(START, 1)[0]
     saved = saved.split(START, 1)[0]
     old_graph, new_graph = GRAPH.search(original), GRAPH.search(saved)
     before = {row['id']: row for row, _ in rows_for(previous)}
     after = {row['id']: row for row, _ in rows_for(current)}
-    changed = {ident for ident in before.keys() | after.keys() if before.get(ident) != after.get(ident)}
+    updates = {row['id']: row for group in ('decisions', 'confirmed_requirements') for row in patch.get(group, [])}
+    changed = updates.keys() | (before.keys() ^ after.keys())
     affected = set(changed)
     while True:
         dependents = {ident for rows in (before, after) for ident, row in rows.items()
@@ -519,12 +494,15 @@ def changed_readback(original, saved, previous, current, target, turn, source_pa
     affected.add(target)
 
     sections = [saved[:new_graph.start()].strip()]
-    graph_diff = list(unified_diff(old_graph[1].splitlines(), new_graph[1].splitlines(),
-                                   fromfile='原讨论图', tofile='已保存讨论图', n=0, lineterm=''))
-    if graph_diff:
-        sections.append('\n'.join(graph_diff))
+    for label, graph in (('原讨论图', old_graph), ('已保存讨论图', new_graph)):
+        fragments = []
+        for line in graph[1].splitlines():
+            nodes, edges = workflow.discussion_graph_parts([line])
+            if affected.intersection(nodes) or any(a in affected or b in affected for a, b in edges):
+                fragments.append(line)
+        if fragments:
+            sections.append(label + '\n' + '\n'.join(fragments))
 
-    old_lines = dict(zip(before, TABLE.search(original)[0].splitlines()[2:]))
     new_lines = dict(zip(after, TABLE.search(saved)[0].splitlines()[2:]))
     table_fields = {'value', 'status', 'implementation', 'verification'}
     turn_span = None if 'answer' in turn else source_span(turn, source_paths)
@@ -532,24 +510,18 @@ def changed_readback(original, saved, previous, current, target, turn, source_pa
     for ident in dict.fromkeys((*before, *after)):
         if ident not in affected:
             continue
-        old = old_lines.get(ident)
         new = new_lines.get(ident)
         if new is not None:
             sections.append(new)
         if ident in changed:
             old_row, new_row = before.get(ident, {}), after.get(ident, {})
-            old_values = {key: old_row[key] for key in sorted(table_fields & old_row.keys())
-                          if old_row[key] != new_row.get(key)}
+            touched = updates.get(ident, old_row).keys()
+            old_values = {key: old_row[key] for key in sorted(table_fields & old_row.keys() & touched)}
             if old_values:
                 sections.append(ident + ' 原值 ' + json.dumps(old_values, ensure_ascii=False))
             shown_fields = {'id', 'depends_on', *table_fields, *REQUIREMENT_SOURCES}
-            if (old_row.get('question') or '') in (old or '') and (new_row.get('question') or '') in (new or ''):
-                if old_row.get('question') != new_row.get('question'):
-                    sections.append(ident + ' 原待问 ' + (old_row.get('question') or '无'))
-                shown_fields.add('question')
             fields = {key: {'原': old_row.get(key), '现': new_row.get(key)}
-                      for key in sorted((old_row.keys() | new_row.keys()) - shown_fields)
-                      if old_row.get(key) != new_row.get(key)}
+                      for key in sorted(touched - shown_fields)}
             if fields:
                 sections.append(ident + ' 其他字段变化 ' + json.dumps(fields, ensure_ascii=False))
             for label, row in (('原依据', old_row), ('现依据', new_row)):
@@ -592,7 +564,7 @@ def summary_write_lock(directory):
             os.close(fd)
 
 
-def atomic_write(path, data, expected):
+def atomic_write(path, data, expected, revision):
     fd, temporary = tempfile.mkstemp(prefix='.discussion-', dir=path.parent)
     try:
         with os.fdopen(fd, 'wb') as stream:
@@ -603,11 +575,11 @@ def atomic_write(path, data, expected):
             if expected is None:
                 os.link(temporary, path)
             else:
-                if digest(path.read_bytes()) != expected:
+                if read_revision(path) != expected:
                     raise ValueError('summary changed concurrently; reread before retrying')
                 os.replace(temporary, path)
             saved = path.read_bytes()
-            if saved != data:
+            if record_revision(parse_record(saved.decode('utf-8').replace('\r\n', '\n'))) != revision:
                 raise ValueError('summary changed during readback; reread before retrying')
             return saved
     finally:
@@ -623,7 +595,8 @@ def verify_interpretation_corrections(record, previous_raw, request, previous_tu
     if not corrections:
         return set()
     state = record['state']
-    if (previous_turn != record['turn'] or state.get('phase') != 'discussion'
+    if (not previous_turn or turn_reference(previous_turn) != turn_reference(record['turn'])
+            or state.get('phase') != 'discussion'
             or state.get('status') != 'continue'
             or state.get('plan', {}).get('presented') is True
             or state.get('execution_begun') is True):
@@ -638,9 +611,8 @@ def verify_interpretation_corrections(record, previous_raw, request, previous_tu
         ident = correction['id']
         old, new = previous_rows.get(ident), rows.get(ident)
         if (ident in verified or old is None or new is None or not old.get('source_ref')
-                or any(old.get(key) != new.get(key) for key in ('source_ref', 'subject', 'status'))
-                or old.get('value') == new.get('value')):
-            raise ValueError('interpretation correction must preserve source, subject and status: ' + str(ident))
+                or any(old.get(key) != new.get(key) for key in ('source_ref', 'status', 'meaning_revision'))):
+            raise ValueError('interpretation correction must preserve source, meaning revision and status: ' + str(ident))
         if not belongs_to_turn(new['source_ref'], record['turn']):
             raise ValueError('interpretation correction source must be inside the same actual message: ' + ident)
         verified.add(ident)
@@ -650,59 +622,82 @@ def verify_interpretation_corrections(record, previous_raw, request, previous_tu
     return verified
 
 
-def verified_verification_changes(record, previous, paths, sources, *, migrating):
-    """Only independent original material can justify a different recorded check."""
-    old_rows = {row['id']: row for row in previous.get('confirmed_requirements', [])}
+def turn_reference(turn):
+    return {key: value for key, value in turn.items() if key != 'answer'}
+
+
+def verify_meaning_revisions(record, previous, patch, paths, sources, *, migrating):
+    """Bind declared semantic changes to fresh evidence by reference."""
     verified = set()
-    for row in record['state'].get('confirmed_requirements', []):
-        ident = row['id']
-        old = old_rows.get(ident)
-        if old is None or old.get('verification') == row.get('verification'):
-            continue
-        if not old.get('verification'):
-            # Initial model-proposed checks still undergo complete draft review.
-            verified.add(ident)
-            continue
-        prior_versions = [old]
-        for change in record.get('decision_history', []):
-            if change['group'] == 'confirmed_requirements' and change['id'] == ident:
-                prior_versions.extend((change['previous'], change['replacement']))
-        prior_spans = [source_span(version[key], paths) for version in prior_versions
-                       for key in REQUIREMENT_SOURCES if key in version]
-        if migrating:
-            # Attaching the original requirement or method for the first time
-            # does not supply new evidence for a different acceptance check.
-            for field, key in (('value', 'source_ref'), ('implementation', 'constraint_source_ref')):
-                if key in row and key not in old and old.get(field) == row.get(field):
-                    prior_spans.append(source_span(row[key], paths))
-        prior_quotes = set()
-        for version in prior_versions:
+    state = record['state']
+    turn = record['turn']
+    for group in ('decisions', 'confirmed_requirements'):
+        old_rows = {row['id']: row for row in previous.get(group, [])}
+        updates = {row['id']: row for row in patch.get(group, [])}
+        for row in state.get(group, []):
+            ident = row['id']
+            old = old_rows.get(ident, {})
+            revision = row.get('meaning_revision')
+            if revision == old.get('meaning_revision'):
+                continue
+            if not workflow.nonempty_text(revision):
+                raise ValueError('meaning_revision requires a new source ID: ' + ident)
+            history = [old]
+            for change in record.get('decision_history', []):
+                if change['group'] == group and change['id'] == ident:
+                    history.extend((change['previous'], change['replacement']))
+            if any(revision == prior.get('meaning_revision') for prior in history):
+                raise ValueError('meaning_revision cannot reuse an earlier source ID: ' + ident)
+            spans = [source_span(prior[key], paths) for prior in history
+                     for key in REQUIREMENT_SOURCES if key in prior]
+            if migrating:
+                # Binding a legacy citation does not make it a new source.
+                spans.extend(source_span(row[key], paths) for key in REQUIREMENT_SOURCES
+                             if key in row and key != 'detail_source_ref' and old.get(key[:-4]))
             for key in REQUIREMENT_SOURCES:
-                description = version.get(key[:-4])
-                if key not in version and isinstance(description, str):
-                    # A manual citation can be "location: full quotation".
-                    prior_quotes.add(description.strip())
-                    prior_quotes.add(re.split(r'[:：]', description, maxsplit=1)[-1].strip())
-        for key in REQUIREMENT_SOURCES:
-            if key not in row:
-                continue
-            reference = row[key]
-            quote = excerpt(reference, sources)
-            if not quote or quote in prior_quotes:
-                continue
-            path, start, end = source_span(reference, paths)
-            lines = sources[reference['source_id']]
-            if any(lines[n - 1].strip() and
-                   not any(old_path == path and first <= n <= last for old_path, first, last in prior_spans)
-                   for n in range(start, end + 1)):
-                verified.add(ident)
-                break
+                ref = row.get(key)
+                if not isinstance(ref, dict) or ref.get('source_id') != revision or not excerpt(ref, sources):
+                    continue
+                path, start, end = source_span(ref, paths)
+                if any(
+                        sources[revision][line - 1].strip() and
+                        not any(path == old_path and first <= line <= last for old_path, first, last in spans)
+                        for line in range(start, end + 1)):
+                    verified.add(ident)
+                    break
+            else:
+                if ('answer' in turn and revision == turn['id']
+                        and any(workflow.nonempty_text(updates.get(ident, {}).get(key[:-4]))
+                                for key in REQUIREMENT_SOURCES)):
+                    verified.add(ident)
+                    continue
+                raise ValueError('meaning_revision requires fresh supporting evidence: ' + ident)
+    goal_revision = state.get('goal_revision')
+    if goal_revision != previous.get('goal_revision'):
+        ref = patch.get('goal_revision_source_ref',
+                        {key: turn[key] for key in ('source_id', 'start', 'end') if key in turn})
+        history = record.setdefault('goal_revision_history', [])
+        original = belongs_to_turn(ref, turn) and ref['source_id'] == goal_revision and excerpt(ref, sources)
+        inline = 'answer' in turn and goal_revision == turn['id']
+        if (not workflow.nonempty_text(goal_revision)
+                or any(goal_revision == item['revision'] for item in history)
+                or not (original or inline)):
+            raise ValueError('goal_revision requires a new source ID and current user evidence')
+        if previous.get('goal_revision'):
+            history.append({'revision': previous['goal_revision'], 'goal': previous.get('goal'),
+                            'source_ref': previous.get('goal_revision_source_ref')})
+        if original:
+            state['goal_revision_source_ref'] = deepcopy(ref)
+        else:
+            state.pop('goal_revision_source_ref', None)
     return verified
 
 
 def retain_replaced_decisions(record, previous, corrections):
     for group in ('decisions', 'confirmed_requirements'):
-        fields = ('value', 'status') if group == 'decisions' else ('value', 'implementation', 'verification')
+        fields = ('value', 'implementation', 'verification', 'meaning_revision')
+        if group == 'decisions':
+            fields += ('status',)
         old_rows = {row['id']: row for row in previous.get(group, [])}
         for row in record['state'].get(group, []):
             old = old_rows.get(row['id'])
@@ -710,7 +705,8 @@ def retain_replaced_decisions(record, previous, corrections):
                 continue
             replaced_reference = group == 'confirmed_requirements' and any(
                 key in old and old[key] != row.get(key) for key in REQUIREMENT_SOURCES)
-            if not replaced_reference and all(old.get(key) == row.get(key) for key in fields):
+            if not replaced_reference and all(old.get(key) == row.get(key)
+                                              for key in ('meaning_revision', 'status')):
                 continue
             if group == 'decisions' and (old.get('status') not in RESOLVED or row['id'] in corrections):
                 continue
@@ -728,14 +724,14 @@ def initialize(summary, request):
         raise ValueError('initialize requires the confirmed goal and its actual source')
     state = initial['state']
     confirmation = state['task_intake']['confirmation_source']
-    record = {'version': 1, 'view_version': 2, 'state': state, 'sources': [],
+    record = {'version': 1, 'view_version': 2, 'record_revision': 1, 'state': state, 'sources': [],
               'turn': {'id': '目标理解确认', 'answer': confirmation}, 'graph_template': 'flowchart TD',
               'legacy_text': '# 任务摘要\n\n本轮消息：\n本轮答复：\n\n```mermaid\nflowchart TD\n```\n\n'
                              + generate_table({'decisions': []}) + '\n'}
     text, _ = render(record, state, 'intake', None, {})
     summary.parent.mkdir(parents=True, exist_ok=True)
-    saved = atomic_write(summary, text.encode('utf-8'), None)
-    return {'ok': True, 'action': 'continue_analysis', 'record_sha256': digest(saved), 'state': state,
+    saved = atomic_write(summary, text.encode('utf-8'), None, record['record_revision'])
+    return {'ok': True, 'action': 'continue_analysis', 'record_revision': record['record_revision'], 'state': state,
             'summary_readback': saved.decode('utf-8').split(START, 1)[0].rstrip()}
 
 
@@ -745,46 +741,51 @@ def prepare(project, summary, request):
         raise ValueError('readback must be full or changes')
     original_bytes = summary.read_bytes()
     original = original_bytes.decode('utf-8').replace('\r\n', '\n')
-    expected = request.get('expected_summary_sha256')
-    if digest(original_bytes) != expected:
-        raise ValueError('expected_summary_sha256 must match the current summary')
     record = parse_record(original)
+    expected = request.get('record_revision')
+    if type(expected) is not int or expected != record_revision(record):
+        raise ValueError('record_revision must match the current summary')
     migrating = record is None
     can_read_changes = False
     if record is None:
         legacy = request.get('legacy_state', {})
         path = local_path(project, legacy.get('path'))
-        legacy_bytes = path.read_bytes()
-        if digest(legacy_bytes) != legacy.get('sha256'):
-            raise ValueError('legacy state must match its observed hash')
         graphs = list(GRAPH.finditer(original))
         if len(graphs) != 1:
             raise ValueError('legacy graph cannot be migrated without loss')
-        record = {'version': 1, 'state': json_object(legacy_bytes), 'sources': [],
+        record = {'version': 1, 'state': load_json(path), 'sources': [],
                   'legacy_text': original, 'graph_template': graphs[0][1]}
     else:
-        old_sources = checked_sources(project, record['sources'], summary)
-        old_state = materialize(record, old_sources)
-        old_kind, old_target, _ = saved_route(record, old_state)
-        if render(record, old_state, old_kind, old_target, old_sources)[0] != original:
-            raise ValueError('generated views changed outside the canonical record')
-        can_read_changes = record.get('view_version') == 2 and old_kind == 'decision'
+        can_read_changes = (record.get('view_version') == 2 and record.get('decision_id') is not None
+                            and GRAPH.search(original) is not None and TABLE.search(original) is not None)
     if record.get('view_version', 1) == 1:
         record['graph_template'], labels = separate_template_dependencies(record['graph_template'], record['state'])
         if labels:
             record['dependency_labels'] = labels
-    registered = {source['id']: source for source in record['sources']}
-    for source in request.get('sources', []):
-        if source['id'] in registered and source != registered[source['id']]:
-            raise ValueError('an original source id cannot be rebound')
-        registered[source['id']] = source
+    registered = {}
+    for registrations in (record['sources'], request.get('sources', [])):
+        if not isinstance(registrations, list):
+            raise ValueError('sources must be a list of original file references')
+        seen = set()
+        for source in registrations:
+            if not isinstance(source, dict) or not {'id', 'path'} <= source.keys():
+                raise ValueError('source requires id and path')
+            ident, path = source['id'], source['path']
+            if not workflow.nonempty_text(ident) or ident in seen:
+                raise ValueError('source ids must be nonempty and unique')
+            seen.add(ident)
+            path = local_path(project, path).relative_to(project).as_posix()
+            if ident in registered and path != registered[ident]['path']:
+                raise ValueError('an original source id cannot be rebound')
+            registered.setdefault(ident, {'id': ident, 'path': path})
     record['sources'] = list(registered.values())
     sources = checked_sources(project, record['sources'], summary)
     source_paths = {ident: local_path(project, source['path']) for ident, source in registered.items()}
     previous = deepcopy(record['state']) if migrating else materialize(record, sources)
     previous_raw = deepcopy(record['state'])
     previous_turn = deepcopy(record.get('turn'))
-    record['state'] = merge_patch(record['state'], request.get('patch', {}))
+    patch = request.get('patch', {})
+    record['state'] = merge_patch(record['state'], patch)
     previous_ids = {row['id'] for row, _ in rows_for(previous)}
     for row, _ in rows_for(record['state']):
         if row['id'] not in previous_ids and re.search(
@@ -802,9 +803,11 @@ def prepare(project, summary, request):
     if not inline_turn and set(record['turn']) != {'id', 'source_id', 'start', 'end'}:
         raise ValueError('turn needs the original source range')
     if previous.get('status') != 'paused' and record['state'].get('status') == 'paused':
-        patch = request.get('patch', {})
         pause_ref = patch.get('discussion_question_waiver_source_ref')
-        if not (inline_turn and patch.get('discussion_question_waiver_source') == record['turn']['answer']
+        if not (inline_turn and previous_turn
+                and workflow.return_source_is_eligible(record['turn']['id'], previous_turn['id'])
+                and patch.get('discussion_question_waiver_source_id', record['turn']['id']) == record['turn']['id']
+                and workflow.nonempty_text(patch.get('discussion_question_waiver_source'))
                 or belongs_to_turn(pause_ref, record['turn'])):
             raise ValueError('new discussion pause must cite the actual current user message')
     record['introduction'] = request.get('introduction', '')
@@ -814,8 +817,10 @@ def prepare(project, summary, request):
     else:
         record.pop('overview', None)
     corrections = verify_interpretation_corrections(record, previous_raw, request, previous_turn)
-    verified_checks = verified_verification_changes(record, previous_raw, source_paths, sources,
-                                                   migrating=migrating)
+    verified_checks = verify_meaning_revisions(record, previous_raw, patch, source_paths, sources,
+                                               migrating=migrating)
+    if corrections and 'discussion_coverage' not in patch:
+        record['state'].pop('discussion_coverage', None)
     retain_replaced_decisions(record, previous_raw, corrections)
     state = materialize(record, sources)
     delivery_history = workflow.discussion_report_delivery_history(previous, state)
@@ -826,7 +831,7 @@ def prepare(project, summary, request):
             and (state.get('analysis_complete') is not True or not state.get('analysis_evidence'))):
         raise ValueError('entering discussion requires completed analysis and its evidence')
     verified_resume = workflow.corrects_discussion_pause(previous, state) or verify_resume(
-        record, previous_raw, previous_turn, request.get('patch', {}), source_paths, sources)
+        record, previous_raw, previous_turn, patch, source_paths, sources)
     issues = workflow.validate(state) + workflow.validate_transition(
         previous, state, verified_corrections=corrections, verified_resume=verified_resume,
         verified_verifications=verified_checks)
@@ -834,14 +839,19 @@ def prepare(project, summary, request):
         raise ValueError(json.dumps(issues, ensure_ascii=False))
     routed = workflow.route(state)
     if routed['action'] == 'check_coverage':
-        return {'ok': True, 'saved': False, **routed, 'instruction': workflow.GUIDANCE['check_coverage']}
-    previous_id = record.get('decision_id') if state['next_action'] == previous.get('next_action') else None
+        return {'ok': True, 'saved': False, 'coverage_scope_ref': workflow.discussion_scope(state),
+                **routed, 'instruction': workflow.GUIDANCE['check_coverage']}
+    previous_id = record.get('decision_id')
+    if any(record['state'].get(key) != previous_raw.get(key)
+           for key in ('next_action_source_ref', 'next_action_source') if key in patch):
+        previous_id = None
     kind, target, routed = route_record(state, request.get('decision_id'), previous_id=previous_id)
     record['view_version'] = 2
     if target:
         record['decision_id'] = target
     else:
         record.pop('decision_id', None)
+    record['record_revision'] = expected + 1
     text, answer = render(record, state, kind, target, sources)
     draft = draft_for(record, state, kind, target, text)
     # Check the generated document before replacing the only record.
@@ -854,47 +864,49 @@ def prepare(project, summary, request):
     data = text.encode('utf-8')
     if b'\r\n' in original_bytes and b'\n' not in original_bytes.replace(b'\r\n', b''):
         data = data.replace(b'\n', b'\r\n')
-    saved = atomic_write(summary, data, expected)
+    saved = atomic_write(summary, data, expected, record['record_revision'])
     saved_text = saved.decode('utf-8')
     if readback == 'changes' and can_read_changes and kind == 'decision' and 'overview' not in record:
         summary_readback = changed_readback(original, saved_text.replace('\r\n', '\n'), previous_raw,
-                                            record['state'], target, record['turn'], source_paths, sources)
+                                            record['state'], target, record['turn'], source_paths, sources, patch)
     else:
         readback = 'full'
         summary_readback = saved_text.split(START, 1)[0].rstrip()
     return {'ok': True, 'action': routed['action'], 'kind': kind, 'decision_id': target,
-            **({'discussion_report_sha256': routed['discussion_report_sha256']} if kind == 'discussion_report' else {}),
-            'record_sha256': digest(saved), 'draft_sha256': digest(draft), 'draft_reply': draft,
-            'review_context_sha256': workflow.discussion_review_context(state),
+            **({'discussion_report_ref': workflow.discussion_report_ref(state)} if kind == 'discussion_report' else {}),
+            'record_revision': record['record_revision'], 'draft_reply': draft,
+            'review_context': workflow.discussion_review_context(state),
             'summary_readback': summary_readback, 'readback': readback,
-            'review_required': True, 'note': 'Source bytes matched; origin/meaning still require review. No delivery recorded.'}
+            'review_required': True, 'note': 'Source references checked. Review the actual reply and its meaning. No delivery recorded.'}
 
 
 def finalize(project, summary, review_input):
     data = summary.read_bytes()
     text = data.decode('utf-8').replace('\r\n', '\n')
-    if digest(data) != review_input.get('record_sha256'):
-        raise ValueError('record changed after preview; prepare and review again')
     record = parse_record(text)
     if record is None:
         raise ValueError('prepare a canonical record first')
+    expected = review_input.get('record_revision')
+    if type(expected) is not int or expected != record_revision(record):
+        raise ValueError('record changed after preview; prepare and review again')
     sources = checked_sources(project, record['sources'], summary)
     state = materialize(record, sources)
-    kind, target, routed = saved_route(record, state)
+    kind, target, _ = saved_route(record, state)
     if record.get('view_version', 1) == 1 and kind == 'decision':
         try:
             route_record(state, decision_id=target)
         except ValueError as error:
             raise ValueError('prepare the existing record again to select the ready question: ' + str(error)) from error
     rendered, answer = render(record, state, kind, target, sources)
-    if rendered != text:
-        raise ValueError('generated views do not match the canonical record')
     draft = draft_for(record, state, kind, target, rendered)
-    if review_input.get('draft_sha256') != digest(draft):
-        raise ValueError('review must address the complete generated draft')
     semantic = deepcopy(review_input.get('semantic_review'))
     if not isinstance(semantic, dict):
         raise ValueError('caller must supply its actual semantic_review; it is never generated')
+    if semantic.get('actual_reply_reviewed') is not True:
+        raise ValueError('caller must explicitly confirm actual_reply_reviewed')
+    if ('reviewed_context' not in semantic
+            or semantic['reviewed_context'] != workflow.discussion_review_context(state)):
+        raise ValueError('reviewed_context must refer to the current state and next action')
     basis = semantic.get('question_basis')
     if kind == 'decision' and isinstance(basis, dict) and 'source_ref' in basis:
         reference = basis.pop('source_ref')
@@ -902,7 +914,10 @@ def finalize(project, summary, review_input):
         if not quote:
             raise ValueError('question_basis source_ref must contain evidence')
         basis['source'] = f"{reference['source_id']}:{reference['start']}-{reference['end']} {quote}"
-    semantic['reviewed_reply_sha256'] = digest(draft)
+    if 'draft_reply' in review_input:
+        draft = review_input['draft_reply']
+        if not workflow.nonempty_text(draft):
+            raise ValueError('draft_reply requires the actual reviewed reply')
     handoff = {'kind': kind, 'semantic_review': semantic}
     recorded_table = None
     if 'overview' in record:
@@ -923,39 +938,22 @@ def finalize(project, summary, review_input):
     graph = workflow.check_final_record({'project': str(project), 'summary': str(summary),
                                          'turn_id': record['turn']['id'], 'answer': answer},
                                         state.get('branch_history', []), decision_ids=[row['id'] for row in state['decisions']])
-    verified = {}
-    inline_sources = False
-    for group in ('decisions', 'confirmed_requirements'):
-        for row in record['state'].get(group, []):
-            if group == 'decisions' and row.get('status') not in RESOLVED:
-                continue
-            if ('task_intake' in state and ('source_ref' not in row or
-                    group == 'confirmed_requirements' and 'constraint_source_ref' not in row
-                    and row.get('constraint_source'))):
-                inline_sources = True
-            if 'source_ref' not in row:
-                continue
-            verified[row['id']] = {'source': excerpt(row['source_ref'], sources)}
-            if group == 'confirmed_requirements' and 'constraint_source_ref' in row:
-                verified[row['id']]['constraint_source'] = excerpt(row['constraint_source_ref'], sources)
     errors = workflow.validate(state) + workflow.validate_discussion_final(
-        state, draft, handoff, graph, verified_sources=None if inline_sources else verified,
-        recorded_table=recorded_table)
-    if inline_sources:
-        for name in workflow.GENERATED_RECORD_REVIEW_CHECKS:
-            error = 'discussion semantic review check failed: ' + name
-            checks = semantic.get('checks')
-            if (not isinstance(checks, dict) or checks.get(name) is not True) and error not in errors:
-                errors.append(error)
+        state, draft, handoff, graph, recorded_table=recorded_table)
+    checks = semantic.get('checks')
+    for name in workflow.GENERATED_RECORD_REVIEW_CHECKS:
+        error = 'discussion semantic review check failed: ' + name
+        if (not isinstance(checks, dict) or checks.get(name) is not True) and error not in errors:
+            errors.append(error)
     result = {'ok': not errors, 'errors': errors}
     if errors:
         workflow.add_error_diagnostics(result, state)
     else:
-        if summary.read_bytes() != data:
+        if read_revision(summary) != expected:
             raise ValueError('record changed during final review; prepare and review again')
-        result.update(draft_reply=draft, record_sha256=digest(data), delivery_recorded=False)
+        result.update(draft_reply=draft, record_revision=expected, delivery_recorded=False)
         if kind == 'discussion_report':
-            result['discussion_report_sha256'] = routed['discussion_report_sha256']
+            result['discussion_report_ref'] = workflow.discussion_report_ref(state)
     return result
 
 
@@ -987,9 +985,9 @@ def main():
             sources = []
             for value in args.source:
                 source = local_path(project, value).read_bytes()
-                sources.append({'path': value, 'sha256': digest(source),
+                sources.append({'path': value,
                                 'lines': len(source.decode('utf-8').splitlines())})
-            result = {'ok': True, 'record_sha256': digest(data), 'canonical': canonical, 'sources': sources}
+            result = {'ok': True, 'record_revision': record_revision(canonical), 'canonical': canonical, 'sources': sources}
         elif args.mode == 'prepare':
             request = json.load(sys.stdin) if args.request == '-' else load_json(local_path(project, args.request))
             result = prepare(project, summary, request)

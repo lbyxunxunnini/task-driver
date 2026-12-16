@@ -1,4 +1,3 @@
-import hashlib
 import json
 import subprocess
 import sys
@@ -109,7 +108,7 @@ class InterruptionReturnTests(unittest.TestCase):
         for key in ('return_question_source', 'return_answer', 'return_answer_source'):
             changed.pop(key)
         self.assertEqual([], controller.validate_transition(self.snapshot(refused), self.snapshot(changed)))
-        altered = dict(changed, resume_point=dict(changed['resume_point'], next_action='改做另一任务'))
+        altered = dict(changed, resume_point=dict(changed['resume_point'], next_action='改做另一任务', action_revision='更换任务'))
         self.assertTrue(controller.validate_transition(self.snapshot(refused), self.snapshot(altered)))
 
     def test_direct_return_reuses_user_instruction_without_a_question(self):
@@ -206,14 +205,20 @@ class InterruptionReturnTests(unittest.TestCase):
                 self.assertEqual(('deliver_interruption_result', status), (result['action'], result['outcome']))
                 waived = handoff('waived')
                 waived['semantic_review']['checks']['result_delivered'] = True
-                waived['semantic_review']['reviewed_reply_sha256'] = hashlib.sha256(reply.encode()).hexdigest()
+                waived['semantic_review']['actual_reply_reviewed'] = True
                 final = dict(discussion_record=READ_ONLY_RECORD, discussion_handoff=waived, draft_reply=reply)
                 self.assertTrue(cli('final', previous, current, **final)['ok'])
-                for bad_reply in ('', reply + ' 回到原题吗？', reply + ' 现在开始执行原任务。'):
+                self.assertFalse(cli('final', previous, current, **dict(final, draft_reply=''))['ok'])
+                for bad_reply in (reply + ' 回到原题吗？', reply + ' 现在开始执行原任务。'):
+                    waived['semantic_review']['checks']['no_trailing_content'] = False
                     self.assertFalse(cli('final', previous, current, **dict(final, draft_reply=bad_reply))['ok'])
+                waived['semantic_review']['checks']['no_trailing_content'] = True
+                waived['semantic_review']['actual_reply_reviewed'] = False
+                self.assertFalse(cli('final', previous, current, **final)['ok'])
+                waived['semantic_review']['actual_reply_reviewed'] = True
                 self.assertFalse(cli('final', previous, current, **dict(final, discussion_handoff=None))['ok'])
                 self.assertNotIn('result_delivery_source', closed)
-                for altered in (dict(current, next_action='执行主线任务'),
+                for altered in (dict(current, next_action='执行主线任务', action_revision='更换任务'),
                                 dict(current, gates=dict(current['gates'], execution='插问结果'))):
                     self.assertEqual('repair_state', cli('next', previous, altered)['action'])
                     self.assertFalse(cli('final', previous, altered, **final)['ok'])
@@ -268,7 +273,7 @@ class InterruptionReturnTests(unittest.TestCase):
                 paused = dict(waiting, status='paused', wait_reason='用户另行暂停主任务',
                               discussion_question_waiver_source='用户第21条：请先暂停主任务', discussion_pause_scope='discussion')
                 self.assertTrue(cli('next', waiting, paused)['hold_main'])
-                self.assertFalse(cli('check', waiting, dict(paused, next_action='执行原计划'))['ok'])
+                self.assertFalse(cli('check', waiting, dict(paused, next_action='执行原计划', action_revision='更换任务'))['ok'])
                 paused_archive = dict(paused, interruptions=[], branch_history=history)
                 self.assertEqual('paused', cli('next', paused, paused_archive)['action'])
                 review = handoff('waived')
@@ -276,6 +281,8 @@ class InterruptionReturnTests(unittest.TestCase):
                 ack = final_payload(dict(final, draft_reply='原任务已暂停。', discussion_handoff=review))
                 self.assertTrue(cli('final', paused, paused_archive, **ack)['ok'])
                 repeated = dict(ack, draft_reply=evidence)
+                review['semantic_review']['checks']['no_duplicate_interruption_result'] = False
+                repeated['discussion_handoff'] = review
                 self.assertFalse(cli('final', paused, paused_archive, **repeated)['ok'])
 
         premature = self.snapshot(dict(refused, result_delivery_source='尚无已送达结果'))
@@ -288,7 +295,7 @@ class InterruptionReturnTests(unittest.TestCase):
         complete = dict(nested, status='complete', result_evidence='323')
         self.assertEqual('deliver_interruption_result', cli('next', before,
                          dict(self.parent, interruptions=[outer, complete]))['action'])
-        moved = dict(outer, next_action='开始执行第一项任务')
+        moved = dict(outer, next_action='开始执行第一项任务', action_revision='更换任务')
         self.assertEqual('repair_state', cli('next', before,
                          dict(self.parent, interruptions=[moved, complete]))['action'])
 
@@ -299,6 +306,7 @@ class InterruptionReturnTests(unittest.TestCase):
         waived['semantic_review'] = bind_review(translation, waived['semantic_review'])
         self.assertTrue(cli('final', self.snapshot(refused), translated, discussion_record=READ_ONLY_RECORD,
                             discussion_handoff=waived, draft_reply=translation)['ok'])
+        waived['semantic_review']['checks']['no_user_question'] = False
         self.assertFalse(cli('final', self.snapshot(refused), translated, discussion_record=READ_ONLY_RECORD,
                              discussion_handoff=waived, draft_reply=translation + ' 现在回到主线吗？')['ok'])
 
@@ -328,7 +336,7 @@ class InterruptionReturnTests(unittest.TestCase):
                     self.assertTrue(controller.validate_discussion_final(
                         new, '17×19 等于 323。是否回到原任务？', waived, previous=old))
                 lifted = dict(archived, status='continue', scope_limited=False)
-                for altered in (lifted, dict(archived, next_action='执行原任务'),
+                for altered in (lifted, dict(archived, next_action='执行原任务', action_revision='更换任务'),
                                 dict(archived, gates=dict(archived['gates'], execution='插问返回指令')),
                                 dict(archived, branch_history=[])):
                     self.assertTrue(controller.validate_transition(active, altered))

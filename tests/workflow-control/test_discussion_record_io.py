@@ -25,7 +25,6 @@ class DiscussionRecordIOTests(unittest.TestCase):
         source = case.root / 'user.txt'
         wording = '和'.join({'graph': '图', 'table': '表'}[view] for view in views)
         source.write_text(source.read_text() + '请展示本轮的' + wording + '。\n')
-        case.request['sources'][0]['sha256'] = record.digest(source.read_bytes())
         case.request['turn']['end'] = 2
         case.request['overview'] = {'views': list(views), 'source_ref': dict(case.ref, start=2, end=2)}
 
@@ -35,16 +34,15 @@ class DiscussionRecordIOTests(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, record.__file__, 'inspect', '--project', str(case.root),
              '--summary', case.summary.name], capture_output=True, text=True, check=True)
-        case.request['expected_summary_sha256'] = json.loads(result.stdout)['record_sha256']
+        case.request['record_revision'] = json.loads(result.stdout)['record_revision']
         preview = case.prepare()
         saved = case.summary.read_bytes()
         self.assertIn(b'\r\n', saved)
         self.assertNotIn(b'\n', saved.replace(b'\r\n', b''))
-        self.assertEqual(record.digest(saved), preview['record_sha256'])
+        self.assertEqual(record.read_revision(case.summary), preview['record_revision'])
         self.assertTrue(record.finalize(case.root, case.summary, case.review(preview))['ok'])
         case.summary.write_bytes(saved.replace(b'\r\n', b'\n'))
-        with self.assertRaisesRegex(ValueError, 'changed after preview'):
-            record.finalize(case.root, case.summary, case.review(preview))
+        self.assertTrue(record.finalize(case.root, case.summary, case.review(preview))['ok'])
 
     def test_competing_prepares_can_only_commit_one_revision(self):
         case = self.case
@@ -79,7 +77,7 @@ class DiscussionRecordIOTests(unittest.TestCase):
             preview = winner.result()
             with self.assertRaisesRegex(ValueError, 'changed concurrently'):
                 loser.result()
-        self.assertEqual(preview['record_sha256'], record.digest(case.summary.read_bytes()))
+        self.assertEqual(preview['record_revision'], record.read_revision(case.summary))
         self.assertIn('第一次修改', preview['draft_reply'])
 
     def test_each_requested_view_is_exact_and_applies_to_this_reply(self):
@@ -98,7 +96,7 @@ class DiscussionRecordIOTests(unittest.TestCase):
                     block = pattern.search(preview['summary_readback'])[0].strip()
                     self.assertEqual(name in views, block in result['draft_reply'])
                 case.request.pop('overview')
-                case.request['expected_summary_sha256'] = preview['record_sha256']
+                case.request['record_revision'] = preview['record_revision']
                 next_preview = case.prepare()
                 self.assertFalse(record.workflow.contains_internal_overview(next_preview['draft_reply']))
 
@@ -125,14 +123,14 @@ class DiscussionRecordIOTests(unittest.TestCase):
         preview = case.prepare()
         source = case.root / 'next.txt'
         source.write_text('这次请用文字说明。')
-        case.request['sources'].append(dict(id='next', path='next.txt', sha256=record.digest(source.read_bytes())))
-        case.request['expected_summary_sha256'] = preview['record_sha256']
+        case.request['sources'].append(dict(id='next', path='next.txt'))
+        case.request['record_revision'] = preview['record_revision']
         case.request['turn'] = dict(id='用户第6条', source_id='next', start=1, end=1)
         with self.assertRaisesRegex(ValueError, 'current user message'):
             case.prepare()
-        self.assertEqual(preview['record_sha256'], record.digest(case.summary.read_bytes()))
+        self.assertEqual(preview['record_revision'], record.read_revision(case.summary))
 
-    def test_missing_original_request_and_later_source_edits_fail_closed(self):
+    def test_missing_original_request_and_lost_source_range_fail_closed(self):
         case = self.case
         self.request_views('graph')
         case.request['overview']['source_ref']['end'] = 99
@@ -142,5 +140,5 @@ class DiscussionRecordIOTests(unittest.TestCase):
         case.request['overview']['source_ref']['end'] = 2
         preview = case.prepare()
         (case.root / 'user.txt').write_text('请不要展示图。')
-        with self.assertRaisesRegex(ValueError, 'original source changed'):
+        with self.assertRaisesRegex(ValueError, 'original material'):
             record.finalize(case.root, case.summary, case.review(preview))

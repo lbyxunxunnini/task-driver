@@ -12,7 +12,8 @@ class ArchivedBranchTests(unittest.TestCase):
 
     def test_related_branch_survives_readback(self):
         controller.check_archived_branches(self.joined, [self.entry])
-        for graph in (self.main, self.joined.replace('换位', '原样'), self.joined.replace('-.->', '')):
+        controller.check_archived_branches(self.joined.replace('换位', '调整位置'), [self.entry])
+        for graph in (self.main, self.joined.replace('|换位|', ''), self.joined.replace('-.->', '')):
             with self.subTest(graph=graph), self.assertRaises(ValueError):
                 controller.check_archived_branches(graph, [self.entry])
 

@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[2] / 'scripts/workflow_control.py'
+sys.path.insert(0, str(SCRIPT.parent))
 spec = importlib.util.spec_from_file_location('workflow_control', SCRIPT)
 controller = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(controller)
@@ -37,8 +38,13 @@ DISCUSSION_GRAPH = [
 READ_ONLY_RECORD = {'read_only_source': '用户要求本次只读，不写任务摘要'}
 
 
+def delivery_event(source):
+    return dict(kind='message', source=source, product='构建1')
+
+
 def observed_evidence(source='测试工具原始输出'):
     return {'kind': 'tool', 'source': source, 'subject': '样例构建 1',
+            'action': '运行样例输入', 'product': '构建1', 'result': 'pass',
             'observed': '样例输入返回了约定结果'}
 
 
@@ -52,7 +58,7 @@ def before_execution_confirmation(current):
 
 def reviewed_coverage(checkpoint):
     checkpoint['discussion_coverage'] = {
-        'scope_sha256': controller.discussion_scope_hash(checkpoint),
+        'scope_ref': controller.discussion_scope(checkpoint),
         'source': '测试中主控复盘了原始目标和当前来源',
         'findings': '已对照本用例逐项要求、实现路径、例外和验法',
     }
@@ -65,6 +71,10 @@ def state(**updates):
              'gates': {'plan': None, 'goals': None, 'execution': None, 'subagents': None},
              'plan': {'presented': False}, 'coverage_checked': True, 'plan_requested': True, 'plan_request_source': '用户明确要求计划'}
     value.update(updates)
+    if value['status'] == 'complete':
+        value.setdefault('current_product', '构建1')
+        if isinstance(value.get('completion_evidence'), str):
+            value['completion_evidence'] = delivery_event(value['completion_evidence'])
     if 'gates' in updates and 'subagents' not in value['gates']:
         value['gates'] = dict(value['gates'], subagents='测试中的用户明确选择')
     if isinstance(value.get('goals'), dict) and value['goals'].get('presented') is True:
@@ -125,6 +135,7 @@ def state(**updates):
             'source': '测试执行授权',
         })
         if isinstance(value['execution_scope'], dict):
+            value['execution_scope'].setdefault('actions_reviewed', True)
             value['execution_scope'].setdefault('subagent_policy', {
                 'execution': 'disabled', 'review': 'disabled',
             })
@@ -271,7 +282,7 @@ def handoff(kind, decision_id=None, review=None, **review_updates):
 
 def bind_review(reply, review):
     result = copy.deepcopy(review)
-    result.setdefault('reviewed_reply_sha256', controller.hashlib.sha256(reply.encode('utf-8')).hexdigest())
+    result.setdefault('actual_reply_reviewed', True)
     return result
 
 
@@ -318,6 +329,163 @@ def interruption(**updates):
              'status':'continue', 'next_action':'查询官网'}
     frame.update(updates)
     return frame
+
+
+class AssuranceTests(unittest.TestCase):
+    def completed(self):
+        return state(phase='execution', status='complete', decisions=[],
+                     plan={'presented': True, 'evidence': '计划'},
+                     goals={'presented': True, 'evidence': '目标'},
+                     gates=dict(plan='确认计划', goals='确认目标', execution='开工', subagents='不复核'),
+                     completion_evidence='交付记录')
+
+    def test_condition_coverage_product_and_failure(self):
+        s = self.completed()
+        g = s['goals']
+        g['included'][0]['conditions'] = {'A': '能打开', 'B': '可保存'}
+        s['goal_scope_baseline']['included'] = copy.deepcopy(g['included'])
+        refresh_execution(s)
+        row = g['evidence_map']['G1'][0]
+        for ids in (None, ['A'], ['A', 'B', 'extra'], ['A', 'B', 'B']):
+            row['condition_ids'] = ids
+            self.assertEqual('repair_state', controller.route(s)['action'])
+        row['condition_ids'] = ['A', 'B']
+        self.assertEqual('complete', controller.route(s)['action'])
+        for change in (dict(result='failed'), dict(result='unverified'), dict(product='旧版'),
+                       dict(action=''), dict(result=None)):
+            g['evidence_map']['G1'] = [row, dict(row, **change)]
+            self.assertEqual('repair_state', controller.route(s)['action'])
+        s.update(completion_basis='user_requested', completion_request_source='用户要求收尾')
+        self.assertIn('user requested completion must record unverified goals: G1', controller.validate(s))
+
+    def test_review_required_and_enabled(self):
+        s = self.completed()
+        scope = s['execution_scope']
+        scope['subagent_policy']['review'] = 'enabled'
+        authorization_fixture(s)
+        refresh_execution(s)
+        self.assertEqual('repair_state', controller.route(s)['action'])
+        review = dict(reviewer='独立审查者', source='报告', coverage='变更及关联代码',
+                      product='构建1', open_issues=[], result='pass')
+        for change in (dict(result='failed'), dict(result='incomplete'), dict(open_issues=['P1']),
+                       dict(reviewer='main'), dict(product='旧版'), dict(coverage='')):
+            s['independent_review_evidence'] = dict(review, **change)
+            self.assertEqual('repair_state', controller.route(s)['action'])
+        s['independent_review_evidence'] = dict(review, reviewer='main', result='main_fallback_pass',
+                                                unavailable_source='宿主不可用回执')
+        self.assertEqual('complete', controller.route(s)['action'])
+        scope['independent_review_required_source'] = '项目规定'
+        refresh_execution(s)
+        self.assertEqual('repair_state', controller.route(s)['action'])
+        s['independent_review_evidence'] = dict(review, operation_id='rev')
+        self.assertEqual('repair_state', controller.route(s)['action'])
+        s['operations'] = [dict(id='rev', reference='工具', status='succeeded', evidence='报告',
+                                side_effect=False, blocks_next=True, reviewer='独立审查者',
+                                product='构建1', review_result='pass')]
+        self.assertEqual('complete', controller.route(s)['action'])
+        old = copy.deepcopy(s)
+        s['independent_review_evidence']['source'] = '旧版失败报告'
+        self.assertEqual('repair_state', controller.route(s)['action'])
+        s['operations'][0]['evidence'] = '旧版失败报告'
+        self.assertIn('retain the recorded review result: rev', controller.validate_transition(old, s))
+
+    def test_review_requirement_and_user_close(self):
+        s = self.completed()
+        old = dict(s, independent_review_required_source='必须独审')
+        self.assertTrue(any('mandatory review' in e for e in controller.validate_transition(old, s)))
+        s['execution_scope']['subagent_policy']['review'] = 'enabled'
+        authorization_fixture(s)
+        refresh_execution(s)
+        s.update(completion_basis='user_requested', completion_request_source='到这里结束')
+        self.assertEqual('repair_state', controller.route(s)['action'])
+        s['review_gap_source'] = '已告知未独审'
+        self.assertEqual('complete', controller.route(s)['action'])
+        s['independent_review_required_source'] = '必须独审'
+        self.assertEqual('repair_state', controller.route(s)['action'])
+
+    def test_legacy_goal_condition_recovery(self):
+        s = self.completed()
+        old = copy.deepcopy(s)
+        s['goals']['evidence_conditions'] = {'G1':{'A':'表头','B':'行数'}}
+        row = s['goals']['evidence_map']['G1'][0]
+        row['condition_ids'] = ['A']
+        self.assertEqual('repair_state', controller.route(s)['action'])
+        row['condition_ids'].append('B')
+        self.assertEqual('complete', controller.route(s)['action'])
+        self.assertEqual([], controller.validate_transition(old, s))
+        self.assertTrue(controller.validate_transition(s, old))
+        self.assertEqual(controller.execution_receipt(s), old['execution_receipt'])
+
+    def test_coverage_links_and_wording(self):
+        s = self.completed()
+        s['confirmed_requirements'] = [{'id': 'R1'}, {'id': 'R2'}]
+        row = dict(source='已确认要求', trigger='提交', expected='有回执',
+                   requirement_ids=['R1'], step_ids=['S1'], goal_ids=['G1'])
+        self.assertIn('plan_coverage missing requirement R2', controller.validate_plan_coverage([row], s))
+        row['requirement_ids'].append('R2')
+        self.assertEqual([], controller.validate_plan_coverage([row], s))
+        for field in ('step_ids', 'goal_ids'):
+            self.assertTrue(controller.validate_plan_coverage([dict(row, **{field:['other']})], s))
+        review = plan_review('提交后获取回执。')
+        self.assertTrue(controller.review_matches_draft('提交后获取回执', review))
+        for invalid in (False, None, 1):
+            self.assertFalse(controller.review_matches_draft('提交后获取回执',
+                                                             dict(review, actual_reply_reviewed=invalid)))
+
+    def test_delivery_event_and_cross_phase_progress(self):
+        s = self.completed()
+        for invalid in ('生成日志', dict(kind='artifact', source='写文件', product='构建1'),
+                        dict(delivery_event('旧交付'), product='旧版')):
+            candidate = dict(s, completion_evidence=invalid)
+            self.assertIn('completion evidence required', controller.validate(candidate))
+        previous = copy.deepcopy(s)
+        previous.update(status='continue', phase='verification', execution_occurred=True)
+        previous['plan']['steps'][0].update(status='pending', evidence=None)
+        current = dict(s, phase='review', execution_occurred=True)
+        self.assertIn('plan step can become done only from in_progress',
+                      controller.validate_transition(previous, current))
+        previous['plan']['steps'][0]['status'] = 'in_progress'
+        self.assertEqual([], controller.validate_transition(previous, current))
+
+    def test_action_id_binding(self):
+        s = self.completed()
+        s['execution_scope'].update(allowed_actions=['S1'], step_actions={'S1':'测试计划步骤'})
+        refresh_execution(s)
+        self.assertEqual([], controller.validate(s))
+        old = copy.deepcopy(s)
+        s['plan']['steps'][0]['action'] = '测试计划步骤。'
+        s['goals']['included'][0]['criterion'] += '。'
+        self.assertEqual([], controller.validate_transition(old, s))
+        self.assertEqual([], controller.validate(s))
+        s['plan']['steps'][0].update(action='替换业务动作', meaning_revision='新的操作要求')
+        self.assertTrue(controller.validate_transition(old, s))
+        self.assertTrue(controller.validate(s))
+        s['execution_scope']['step_actions'] = {'other': '替换业务动作'}
+        self.assertTrue(any('step_actions' in e for e in controller.validate(s)))
+
+    def test_host_equivalence_binds_actual_rows_and_goals(self):
+        items = [dict(id='G1',criterion='打开'), dict(id='G2',criterion='保存')]
+        s = dict(goals=dict(included=items))
+        self.assertEqual('G1：打开\nG2：保存', controller.host_draft(s)['aggregate'])
+        for kind, mapping in [('aggregate', {'h':['G1','G2']}), ('task_list', {'h':['G1'], 'j':['G2']})]:
+            rows = [dict(host_id=k, objective='任务 '+','.join(ids)) for k, ids in mapping.items()]
+            s.update(goal_tracking_host_kind=kind, goal_tracking_host_readback=rows)
+            s['host_review'] = dict(result='equivalent', differences='任务标题', mapping=mapping, conflicts=[])
+            # Use actual equivalent descriptions, not an ID-only summary.
+            for row in rows:
+                row['objective'] = '任务 ' + '、'.join(controller.host_draft(s)['task_list'][i] for i in mapping[row['host_id']])
+            original = rows[0]['objective']
+            self.assertTrue(controller.host_objectives_match(s, 'h'))
+            rows[0]['objective'] += '不保存'
+            s['host_review']['result'] = 'conflict'
+            self.assertFalse(controller.host_objectives_match(s, 'h'))
+            rows[0]['objective'] = original
+            s['host_review']['result'] = 'equivalent'
+            s['host_review']['conflicts'] = ['额外限制']
+            self.assertFalse(controller.host_objectives_match(s, 'h'))
+            s['host_review']['conflicts'] = []
+            mapping['h'] = ['G2']
+            self.assertFalse(controller.host_objectives_match(s, 'h'))
 
 
 class ControlTests(unittest.TestCase):
@@ -398,7 +566,7 @@ class ControlTests(unittest.TestCase):
                   wait_evidence='已展示验收问题', execution_occurred=False, decisions=[],
                   plan={'presented': True, 'evidence': '计划消息'},
                   independent_action='只读核对现有材料',
-                  independent_action_read_only=True,
+                  independent_action_read_only=True, independent_action_reviewed=True,
                   read_only_scope={'allowed_actions': ['只读核对现有材料'], 'source': '用户只读要求'},
                   gates={'plan': None, 'goals': None, 'execution': None, 'subagents': None})
         self.assertEqual('只读核对现有材料', controller.route(s)['independent_action'])
@@ -432,7 +600,7 @@ class ControlTests(unittest.TestCase):
         s['plan']['steps'] = [{'id':'S1','action':'完成委托步骤','status':'done','evidence':'委托结果'}]
         s.update(analysis_complete=True, analysis_evidence='委托分析',
                  discussion_closed=True, discussion_closure_source='委托讨论闭合',
-                 execution_scope={'allowed_paths':['test'],'allowed_actions':['完成委托步骤'],'source':'委托执行范围'},
+                 execution_scope={'actions_reviewed':True,'allowed_paths':['test'],'allowed_actions':['完成委托步骤'],'source':'委托执行范围'},
                  execution_begun=True, execution_receipt='委托执行回执',
                  goal_tracking_mode='plan', goal_tracking_source='委托计划条目',
                  goal_tracking_confirmation_source='用户委托跟踪方式',
@@ -556,7 +724,7 @@ class ControlTests(unittest.TestCase):
         self.assertIn('discussion transition answer must match the preceding question',
                       controller.validate_transition(previous, current))
         current = confirm_discussion_transition(dict(previous, status='continue', decisions=[
-            dict(decision, value='Android 和 iOS', source='用户同意收口并增加 iOS'),
+            dict(decision, value='Android 和 iOS', source='用户第 9 条：增加 iOS', meaning_revision='用户第 9 条'),
         ]))
         self.assertIn('discussion transition must be reconfirmed after a material change',
                       controller.validate_transition(previous, current))
@@ -575,7 +743,9 @@ class ControlTests(unittest.TestCase):
     def test_narrowed_goal_requires_a_newly_presented_closure_question(self):
         original = wait_for_discussion_transition(state(
             goal='交付 PDF 和 Word', decisions=[], confirmed_requirements=[report_requirement()]))
-        narrowed = dict(original, goal='只交付 PDF')
+        same_goal = dict(original, goal='交付 PDF 与 Word')
+        self.assertEqual([], controller.validate_transition(original, same_goal))
+        narrowed = dict(original, goal='只交付 PDF', goal_revision='用户第 6 条')
         error = 'discussion transition must be reconfirmed after a material change'
         self.assertIn(error, controller.validate_transition(original, narrowed))
         waiting_for_material = dict(narrowed, status='wait_tool', wait_reason='还要核对 PDF 的样本',
@@ -754,7 +924,7 @@ class ControlTests(unittest.TestCase):
 
     def test_resolved_waiting_decision_cannot_keep_old_wait(self):
         question = '有草稿时要先弹窗吗？'
-        before = state(status='wait_user', wait_reason='等待重进规则', wait_evidence=question,
+        before = state(status='wait_user', wait_reason='等待重进规则', wait_evidence='助手第 4 条', wait_decision_id='D8',
                        plan_requested=False,
                        decisions=[{'id': 'D8', 'subject': '重进规则', 'status': 'pending', 'question': question}])
         answered = dict(before, decisions=[dict(before['decisions'][0], status='decided',
@@ -763,9 +933,10 @@ class ControlTests(unittest.TestCase):
         self.assertIn(error, controller.validate_transition(before, answered))
         self.assertIn(error, controller.validate(dict(answered, wait_decision_id='D8')))
         active = dict(answered, status='continue')
+        active.pop('wait_decision_id')
         self.assertEqual('check_coverage', controller.route(active)['action'])
         self.assertEqual('request_plan_transition', controller.route(reviewed_coverage(active))['action'])
-        self.assertEqual('paused', controller.route(dict(answered, status='paused'))['action'])
+        self.assertEqual('paused', controller.route(dict(active, status='paused'))['action'])
 
     def test_authorization_handoff_checks_real_missing_gates_without_overriding_revision(self):
         gates = dict.fromkeys(controller.GATES, None)
@@ -788,7 +959,8 @@ class ControlTests(unittest.TestCase):
                 self.assertTrue(controller.validate_plan_final(
                     checkpoint, ' ', {'semantic_review': empty_review}, routed))
                 self.assertTrue(controller.validate_plan_final(
-                    checkpoint, '正文改动后必须重审。', {'semantic_review': review}, routed))
+                    checkpoint, '正文改动后必须重审。',
+                    {'semantic_review': dict(review, actual_reply_reviewed=False)}, routed))
                 review['authorization_options'] = []
                 self.assertTrue(controller.validate_plan_final(checkpoint, reply, {'semantic_review': review}, routed))
         mandatory = dict(current, independent_review_required_source='适用规则明确要求独立审查')
@@ -829,7 +1001,11 @@ class ControlTests(unittest.TestCase):
         }
         self.assertIn('execution assessment does not authorize the recorded action',
                       controller.validate_authorization_evidence(checkpoint))
-        checkpoint['authorization_evidence']['execution']['decision'] = 'start'
+        checkpoint['authorization_evidence']['execution'].update(answer=answer, decision='start')
+        checkpoint['authorization_evidence']['subagents'].pop('answer')
+        self.assertEqual([], controller.validate_authorization_evidence(checkpoint))
+        checkpoint['gates']['subagents'] = '用户答复 B'
+        checkpoint['authorization_evidence']['subagents']['source'] = '用户答复 B'
         self.assertTrue(controller.validate_authorization_evidence(checkpoint))
         checkpoint['authorization_evidence'].pop('subagents')
         self.assertTrue(controller.validate_authorization_evidence(checkpoint))
@@ -889,7 +1065,7 @@ class ControlTests(unittest.TestCase):
         final['semantic_review']['checks']['requirements_covered'] = False
         self.assertTrue(discussion_errors(s, '- 交付 PDF\n' + question, final))
         final['semantic_review']['checks']['requirements_covered'] = True
-        item['source'] = '查一下已有方案'
+        final['approach_basis']['source'] = '另一个决定的来源'
         self.assertTrue(discussion_errors(s, recap + question, final))
 
     def test_closure_extra_explanation_requires_review_of_the_actual_draft(self):
@@ -900,23 +1076,24 @@ class ControlTests(unittest.TestCase):
             final = handoff('plan_transition', reviewer=reviewer)
             self.assertTrue(controller.validate_discussion_final(s, reply, final))
             review = final['semantic_review']
-            review['reviewed_reply_sha256'] = controller.hashlib.sha256(reply.encode('utf-8')).hexdigest()
+            review['actual_reply_reviewed'] = True
             review['checks']['no_new_material_choices'] = True
             self.assertEqual([], discussion_errors(s, reply, final))
             self.assert_closure_cli(s, final, reply, True)
             changed = '另将报告上传公有云。\n' + reply
+            review['actual_reply_reviewed'] = False
             self.assertTrue(discussion_errors(s, changed, final))
-            review['reviewed_reply_sha256'] = controller.hashlib.sha256(changed.encode('utf-8')).hexdigest()
+            review['actual_reply_reviewed'] = True
             review['checks']['no_new_material_choices'] = False
             self.assertTrue(discussion_errors(s, changed, final))
             review['checks']['no_new_material_choices'] = True
             review['status'] = 'fail'
             self.assertTrue(discussion_errors(s, changed, final))
-            # A draft hash does not substitute for a missing required summary.
+            # Reviewing the actual reply does not make missing requirements pass.
             missing = '整体思路已经明确。\n' + CLOSURE_QUESTION
             review['status'] = 'pass'
             review['checks']['requirements_covered'] = False
-            review['reviewed_reply_sha256'] = controller.hashlib.sha256(missing.encode('utf-8')).hexdigest()
+            review['actual_reply_reviewed'] = True
             self.assertTrue(discussion_errors(s, missing, final))
 
     def test_first_closure_cli_binds_each_visible_check_to_its_record(self):
@@ -950,7 +1127,8 @@ class ControlTests(unittest.TestCase):
         previous = wait_for_discussion_transition(copy.deepcopy(checkpoint))
         confirmed = confirm_discussion_transition(checkpoint)
         self.assertEqual([], controller.validate_transition(previous, confirmed))
-        confirmed['decisions'][0]['verification'] = '只检查文件名'
+        confirmed['decisions'][0].update(verification='只检查文件名', meaning_revision='用户第 8 条',
+                                         source='用户第 8 条：改验文件名')
         self.assertIn('discussion transition must be reconfirmed after a material change',
                       controller.validate_transition(previous, confirmed))
 
@@ -1012,7 +1190,7 @@ class ControlTests(unittest.TestCase):
             run(final, False)
             for content, valid in [
                 (summary, True), (summary.replace('用户第 3 条', '用户第 2 条'), False),
-                (summary.replace(record['answer'], '旧答案'), False), (summary + '\n' + graph, False),
+                (summary.replace(record['answer'], ''), False), (summary + '\n' + graph, False),
                 (summary.replace(graph, '```mermaid\nflowchart TD\na["当前位置：a --> b"]\n```'), False),
                 (summary.replace('当前位置', '之前位置'), False), (summary.replace('目标确认', '当前位置'), False),
                 (summary.replace('| 怎么验 |', '| 方法 |'), False), (summary.replace('打开文件', ''), False),
@@ -1030,7 +1208,10 @@ class ControlTests(unittest.TestCase):
             payload['discussion_handoff']['overview_request_source'] = '请把当前讨论树给我看'
             run(final, True)
             payload['draft_reply'] = graph + '\n' + recap
+            run(final, True)
+            payload['discussion_handoff']['semantic_review']['checks']['source_meaning_preserved'] = False
             run(final, False)
+            payload['discussion_handoff']['semantic_review']['checks']['source_meaning_preserved'] = True
             payload['draft_reply'] = recap
             run(final, False)
             del payload['discussion_handoff']['overview_request_source']
@@ -1125,7 +1306,8 @@ class ControlTests(unittest.TestCase):
                 self.assert_closure_cli(bad, final, reply, False)
         previous = wait_for_discussion_transition(copy.deepcopy(s))
         confirmed = confirm_discussion_transition(s)
-        confirmed['confirmed_requirements'][0]['implementation'] = '改发邮件'
+        confirmed['confirmed_requirements'][0].update(implementation='改发邮件', meaning_revision='用户第 9 条',
+                                                      constraint_source='用户第 9 条：改发邮件')
         self.assertIn('discussion transition must be reconfirmed after a material change',
                       controller.validate_transition(previous, confirmed))
 
@@ -1156,7 +1338,9 @@ class ControlTests(unittest.TestCase):
                 new = copy.deepcopy(old)
                 row = new['confirmed_requirements'][0]
                 row[field] = '调整后的要求、限定或验法'
-                self.assertIn(f'changed confirmed requirement R1.{field} requires fresh supporting evidence',
+                self.assertEqual([], controller.validate_transition(old, new))
+                row['meaning_revision'] = '本轮实际依据'
+                self.assertIn('changed confirmed requirement R1 requires fresh supporting evidence',
                               controller.validate_transition(old, new))
                 row[evidence] = '本轮实际依据：' + row[field]
                 self.assertIn('changed scope requires reviewing retained authorizations',
@@ -1169,15 +1353,42 @@ class ControlTests(unittest.TestCase):
         new['confirmed_requirements'][1]['id'] = 'R1'
         self.assertIn('confirmed requirement id missing or duplicated', controller.validate(new))
 
+    def test_revision_checks_message_identity_not_its_description(self):
+        prior = dict(report_requirement(), source='U2（原始要求）：按周统计')
+        previous = state(decisions=[], confirmed_requirements=[prior])
+        for locator, text, valid in [
+                ('U3', 'U3（业务补充）：改为按月统计', True),
+                ('U3', ' U3 (new) : 改为按月统计', True),
+                ('U3', 'U30：改为按月统计', False),
+                ('U3', 'U3-1：改为按月统计', False),
+                ('U2（换注释）', 'U2（换注释）：新说明', False),
+                ('U2', 'U2：修改旧消息的描述', False)]:
+            with self.subTest(source=text):
+                row = dict(prior, meaning_revision=locator, source=text, value='按月统计')
+                current = dict(previous, confirmed_requirements=[row])
+                errors = controller.validate_transition(previous, current)
+                self.assertEqual(valid, not errors, errors)
+
+    def test_qualified_revision_keeps_the_full_message_locator(self):
+        self.assertFalse(controller.newly_cited('U1:改注释：上限', 'U1:改注释', ['U1: 原要求']))
+        self.assertTrue(controller.newly_cited('U3 : 新上限', 'U3', ['U1：原要求']))
+        self.assertTrue(controller.fresh_message('msg:U23：同意', 'msg:U20：展示'))
+        self.assertFalse(controller.fresh_message('msg:U20：新说明', 'msg:U20：展示'))
+        old = ['msg:U1：原要求']
+        self.assertTrue(controller.newly_cited('msg:U3：新要求', 'msg:U3', old))
+        self.assertFalse(controller.newly_cited('msg:U1（换注释）', 'msg:U1', old))
+        self.assertFalse(controller.newly_cited('U1:说明', 'U1:说明', ['U1']))
+
     def test_manual_verification_change_requires_a_citation_independent_of_the_new_proposal(self):
         old = report_requirement()
         previous = state(decisions=[], confirmed_requirements=[old])
         check = '只看文件是否存在'
-        for evidence, valid in [(f"模型方案（未执行）：{old['implementation']}；验法：{check}", False),
-                                (old['constraint_source'], False), (check, False),
+        for evidence, valid in [(None, False), (old['constraint_source'], False),
+                                (f"模型方案（未执行）：{old['implementation']}；验法：{check}", False),
+                                (check, False),
                                 ('用户第 8 条：本次验收改成只看文件是否存在。', True)]:
             with self.subTest(evidence=evidence):
-                row = dict(old, verification=check, detail_source=evidence)
+                row = dict(old, verification=check, detail_source=evidence, meaning_revision='用户第 8 条')
                 current = dict(previous, confirmed_requirements=[row])
                 errors = controller.validate_transition(previous, current)
                 self.assertEqual(valid, not errors, errors)
@@ -1201,13 +1412,19 @@ class ControlTests(unittest.TestCase):
                          approach_basis={'decision_id': 'D2', 'source_quote': delivery['source']})
             with self.subTest(reviewer=reviewer):
                 self.assert_closure_cli(s, final, reply, True)
+                self.assert_closure_cli(s, final, reply.replace('取包（已决定）', '领取文件（已决定）')
+                                        .replace('| 本地保存 |', '| 保存到本机 |'), True)
                 for old, new in [('```mermaid', '```text'), ('```mermaid', '    ```mermaid'), ('flowchart TD', '交付周报 → 导出 PDF'),
-                                 ('q1["取包（已决定）"]', 'q1["虚构问题（已决定）"]'),
                                  ('discuss --> q1', 'goal --> q1'), ('discuss --> q1["取包（已决定）"]', ''),
-                                 ('计划目标', '当前位置：计划目标'), ('当前位置：等待用户同意', '已同意'),
-                                 ('逐项核对', '开始执行'), ('```\n要求表', 'click plan "url"\n```\n要求表'),
-                                 ('| 本地保存 |', '| 导出 PDF |'), ('| 已确认 |', '| 已决定 |')]:
+                                 ('```\n要求表', 'click plan "url"\n```\n要求表'),
+                                 ('| 已确认 |', '| 已决定 |')]:
                     self.assert_closure_cli(s, final, reply.replace(old, new), False)
+                final['semantic_review']['checks']['source_meaning_preserved'] = False
+                for old, new in [('取包（已决定）', '虚构问题（已决定）'), ('计划目标', '当前位置：计划目标'),
+                                 ('当前位置：等待用户同意', '已同意'), ('逐项核对', '开始执行'),
+                                 ('| 本地保存 |', '| 导出 PDF |')]:
+                    self.assert_closure_cli(s, final, reply.replace(old, new), False)
+                final['semantic_review']['checks']['source_meaning_preserved'] = True
                 final['semantic_review']['checks']['requirements_covered'] = False
                 self.assert_closure_cli(s, final, reply.replace(REPORT_SUMMARY, ''), False)
                 final['semantic_review']['checks']['requirements_covered'] = True
@@ -1231,19 +1448,17 @@ class ControlTests(unittest.TestCase):
                     ('整体思路沿用已确认规范。', '下面逐项说明交付和验收。', '上述内容覆盖本次要求。')):
                 reply = '\n'.join([before, graph, between, table, after, REPORT_SUMMARY, CLOSURE_QUESTION])
                 review = final['semantic_review']
-                review['reviewed_reply_sha256'] = controller.hashlib.sha256(reply.encode('utf-8')).hexdigest()
+                review['actual_reply_reviewed'] = True
                 review['checks']['no_new_material_choices'] = True
                 self.assert_closure_cli(checkpoint, final, reply, True)
             for bad in (
-                    reply.replace('逐项核对', '开始执行'),
-                    reply.replace('| 导出 PDF |', '| 上传公有云 |'),
                     reply.replace(graph, graph + '\n' + graph),
                     reply.replace(graph, graph + '\n' + '\n'.join('> ' + line for line in graph.splitlines())),
                     reply.replace(table, table + '\n' + table),
                     reply.replace('| 已确认 |', '| 已确认 |\n| 额外要求 | 上传 | 打开 | 已确认 |'),
                     reply.replace('```mermaid', '```text')):
-                # Re-reviewing cannot legitimize a tampered or duplicate structured block.
-                final['semantic_review']['reviewed_reply_sha256'] = controller.hashlib.sha256(bad.encode('utf-8')).hexdigest()
+                # Semantic review cannot replace structural checks.
+                final['semantic_review']['actual_reply_reviewed'] = True
                 self.assert_closure_cli(checkpoint, final, bad, False)
 
     def test_discussion_graph_orders_and_escapes_resolved_decision_subjects(self):
@@ -1294,6 +1509,7 @@ class ControlTests(unittest.TestCase):
         self.assert_closure_cli(checkpoint, final, body.replace('运营', '销售'), False)
         final['semantic_review']['checks']['source_meaning_preserved'] = True
         del first['business_context'], second['business_context']
+        final['semantic_review']['checks']['requirements_covered'] = False
         self.assert_closure_cli(checkpoint, final, body.replace('（财务）', '').replace('（运营）', ''), False)
 
     def test_transition_self_review_alone_cannot_establish_choice_coverage(self):
@@ -1323,7 +1539,8 @@ class ControlTests(unittest.TestCase):
         final['semantic_review']['checks']['requirements_covered'] = True
         reply = hosting + '\n排除境外存储：限定境内区域，核验时检查存储区域。\n' + question
         self.assertEqual([], discussion_errors(s, reply, final))
-        s['decisions'][0]['value'] = '只要求比较方案'
+        s['decisions'][0].update(value='只要求比较方案', meaning_revision='用户第 9 条',
+                                 source='用户第 9 条：只要求比较方案')
         self.assertTrue(discussion_errors(s, reply, final))
 
     def test_discussion_final_without_pending_asks_to_end_and_present_plan(self):
@@ -1452,18 +1669,21 @@ class ControlTests(unittest.TestCase):
                                     discussion_errors(s, reply, missing)))
 
         observed = basis['observed_behavior']
+        basis['scope_id'] = 'entry-2'
         observed['scope'] = '编辑页的其他入口'
+        observed['scope_id'] = 'entry-3'
         self.assertIn('question_basis observation must identify the same entry, action, and state',
                       discussion_errors(s, reply, review))
-        observed['scope'] = basis['behavior_scope']
+        observed['scope'] = '从第二个入口继续编辑'
+        observed['scope_id'] = 'entry-2'
         observed['result'] = '一个入口打开现有记录，另一个未提供恢复功能'
         self.assertTrue(any('unavailable implementation requires result:null' in error
                             for error in discussion_errors(s, reply, review)))
         with tempfile.TemporaryDirectory() as directory:
             entry = Path(directory) / 'entry.txt'
             entry.write_text('打开已保存记录\n继续编辑\n')
-            observed['implementation'] = {'kind': 'reference', 'path': str(entry), 'line': 1, 'quote': '继续编辑'}
-            self.assertIn('question_basis implementation quote does not match the cited file and line',
+            observed['implementation'] = {'kind': 'reference', 'path': str(entry), 'line': 3, 'quote': '恢复编辑'}
+            self.assertIn('question_basis implementation requires an existing file and line',
                           discussion_errors(s, reply, review))
             observed['implementation']['line'] = 2
             self.assertEqual([], discussion_errors(s, reply, review))
@@ -1488,9 +1708,9 @@ class ControlTests(unittest.TestCase):
             self.assertIn(gap_error, discussion_errors(s, reply, review))
             requirement = Path(directory) / 'requirements.md'
             requirement.write_text('从第二入口打开必须恢复已有记录。\n')
-            observed['gap_requirement'] = {'path': str(requirement), 'line': 1, 'quote': '此处可以恢复'}
+            observed['gap_requirement'] = {'path': str(requirement), 'line': 2, 'quote': '从第二入口恢复记录'}
             self.assertIn(gap_error, discussion_errors(s, reply, review))
-            observed['gap_requirement']['quote'] = '从第二入口打开必须恢复已有记录'
+            observed['gap_requirement']['line'] = 1
             self.assertEqual([], discussion_errors(s, reply, review))
             observed['gap_requirement'] = {'user_quote': '用户：从第二入口打开时必须恢复已有记录。'}
             self.assertEqual([], discussion_errors(s, reply, review))
@@ -1639,7 +1859,7 @@ class ControlTests(unittest.TestCase):
     def test_previous_coverage_is_invalidated_by_material_facts_not_the_next_action(self):
         ready = state(decisions=[], plan_requested=False, confirmed_requirements=[report_requirement()])
         self.assertEqual('request_plan_transition', controller.route(dict(ready, next_action='同一讨论的下一步'))['action'])
-        changed = dict(ready, analysis_evidence='发现核对版式还缺字体材料')
+        changed = dict(ready, analysis_evidence='发现核对版式还缺字体材料', discussion_scope_source='资料第 3 条')
         self.assertEqual('check_coverage', controller.route(changed)['action'])
         self.assertEqual('request_plan_transition', controller.route(reviewed_coverage(changed))['action'])
         ready.pop('discussion_coverage')
@@ -1651,7 +1871,7 @@ class ControlTests(unittest.TestCase):
         error = 'discussion transition must be reconfirmed after a material change'
         unrelated = dict(waiting, next_action='归档与范围无关的答复')
         self.assertEqual([], controller.validate_transition(waiting, unrelated))
-        changed = dict(waiting, analysis_evidence='查实打印规定适用于这份报告')
+        changed = dict(waiting, analysis_evidence='查实打印规定适用于这份报告', discussion_scope_source='打印规定第 2 条')
         self.assertIn(error, controller.validate_transition(waiting, changed))
         self.assertIn(error, discussion_errors(
             changed, '是否结束讨论并开始展示正式计划与目标？', handoff('plan_transition')))
@@ -1665,7 +1885,7 @@ class ControlTests(unittest.TestCase):
         self.assertEqual('continue_analysis', controller.route(limited)['action'])
         unverified = dict(limited, independent_action='查看邮件附件')
         self.assertEqual('continue_analysis', controller.route(unverified)['action'])
-        approved = dict(unverified, independent_action_read_only=True,
+        approved = dict(unverified, independent_action_read_only=True, independent_action_reviewed=True,
                         read_only_scope={'allowed_actions': ['查看邮件附件'], 'source': '用户允许只读附件'})
         self.assertEqual('continue_local', controller.route(approved)['action'])
         pending = dict(limited, decisions=state()['decisions'])
@@ -1681,7 +1901,7 @@ class ControlTests(unittest.TestCase):
         self.assertTrue(discussion_errors(deliverable, '要等完整画板吗？', handoff('decision', 'd1')))
         self.assertTrue(controller.validate(dict(deliverable, status='paused', wait_reason='用户限定了出计划')))
         delivered = dict(deliverable, discussion_report_delivery_source='助手实际发出的阶段报告',
-                         discussion_report_delivery_sha256=controller.discussion_report_hash(deliverable))
+                         discussion_report_delivery_ref=controller.discussion_report_ref(deliverable))
         self.assertEqual('resolve_pending', controller.route(delivered)['action'])
         self.assertEqual('continue_current_phase', controller.route(dict(delivered, decisions=[]))['action'])
 
@@ -1725,24 +1945,28 @@ class ControlTests(unittest.TestCase):
     def test_discussion_report_delivery_is_bound_to_the_request_and_result(self):
         report = state(plan_requested=False, coverage_checked=False,
                        discussion_report_source='用户第3条：先看规则梳理', discussion_report_result='规则 A')
-        digest = controller.route(report)['discussion_report_sha256']
+        request = controller.route(report)['discussion_report_ref']
+        self.assertEqual(report['discussion_report_source'], request)
         legacy = dict(report, discussion_report_delivery_source='助手第4条：已发送规则 A')
         self.assertEqual('repair_state', controller.route(legacy)['action'])
-        self.assertEqual(digest, controller.route(legacy)['discussion_report_sha256'])
-        delivered = dict(legacy, discussion_report_delivery_sha256=digest)
+        self.assertEqual(request, controller.route(legacy)['discussion_report_ref'])
+        delivered = dict(legacy, discussion_report_delivery_ref=request)
         self.assertEqual([], controller.validate_transition(legacy, delivered))
         self.assertEqual('resolve_pending', controller.route(delivered)['action'])
 
+        paraphrased = dict(delivered, discussion_report_result='适用规则为 A')
+        self.assertEqual([], controller.validate_transition(delivered, paraphrased))
+        self.assertEqual('resolve_pending', controller.route(paraphrased)['action'])
         for update in ({'discussion_report_source': '用户第5条：再发一次规则梳理'},
-                       {'discussion_report_result': '规则 B'}):
+                       {'discussion_report_source': '用户第5条：补查规则 B', 'discussion_report_result': '规则 B'}):
             with self.subTest(update=update):
                 changed = dict(delivered, **update)
                 self.assertEqual('repair_state', controller.route(changed)['action'])
-                changed['discussion_report_delivery_sha256'] = controller.discussion_report_hash(changed)
+                changed['discussion_report_delivery_ref'] = controller.discussion_report_ref(changed)
                 self.assertIn('a changed discussion report requires its own delivery source',
                               controller.validate_transition(delivered, changed))
                 changed.pop('discussion_report_delivery_source')
-                changed.pop('discussion_report_delivery_sha256')
+                changed.pop('discussion_report_delivery_ref')
                 self.assertEqual('discussion_report', controller.route(changed)['action'])
                 self.assertIn('keep historical discussion report delivery sources when continuing',
                               controller.validate_transition(delivered, changed))
@@ -1750,7 +1974,7 @@ class ControlTests(unittest.TestCase):
                     delivered, changed)
                 self.assertEqual([], controller.validate_transition(delivered, changed))
                 recycled = dict(changed, discussion_report_delivery_source=delivered['discussion_report_delivery_source'],
-                                discussion_report_delivery_sha256=controller.discussion_report_hash(changed))
+                                discussion_report_delivery_ref=controller.discussion_report_ref(changed))
                 self.assertIn('a delivery source already belongs to a different discussion report',
                               controller.route(recycled)['errors'])
                 new_delivery = dict(recycled, discussion_report_delivery_source='助手第6条：已经发出本次梳理')
@@ -1774,18 +1998,22 @@ class ControlTests(unittest.TestCase):
         handoff_info = handoff('decision', 'd1', reviewer='independent')
         review = handoff_info['semantic_review']
         review.update(agent_id='reviewer-a', authorization_source='用户允许讨论复核',
-                      reviewed_context_sha256=controller.discussion_review_context(checkpoint))
+                      reviewed_context=controller.discussion_review_context(checkpoint))
         reply = checkpoint['decisions'][0]['question']
         self.assertEqual([], discussion_errors(checkpoint, reply, handoff_info))
-        revised = dict(checkpoint, next_action='已补充用户刚给出的本机范围')
+        revised = dict(checkpoint, next_action='已补充用户刚给出的本机范围', action_revision='用户第 5 条')
         self.assertIn('discussion reviewer must address the current state and next action',
                       discussion_errors(revised, reply, handoff_info))
         changed_question = copy.deepcopy(checkpoint)
-        changed_question['decisions'][0]['question'] = '权限沿用成员配置还是只给管理员？'
-        self.assertEqual(controller.discussion_scope_hash(checkpoint), controller.discussion_scope_hash(changed_question))
+        changed_question['decisions'][0]['question'] = '选本机文件夹或共享文件夹？'
+        self.assertEqual(controller.discussion_scope(checkpoint), controller.discussion_scope(changed_question))
+        self.assertEqual([], discussion_errors(changed_question, changed_question['decisions'][0]['question'],
+                                               handoff_info, previous=checkpoint))
+        changed_question['decisions'][0].update(question='权限沿用成员配置还是只给管理员？',
+                                               meaning_revision='用户第 6 条')
         self.assertIn('discussion reviewer must address the current state and next action',
                       discussion_errors(changed_question, reply, handoff_info, previous=checkpoint))
-        review['reviewed_context_sha256'] = controller.discussion_review_context(changed_question)
+        review['reviewed_context'] = controller.discussion_review_context(changed_question)
         self.assertEqual([], discussion_errors(changed_question, changed_question['decisions'][0]['question'],
                                                handoff_info, previous=checkpoint))
 
@@ -2059,7 +2287,17 @@ class ControlTests(unittest.TestCase):
             return json.loads(result.stdout)
 
         self.assertIn('formal plan requires a nonempty plan_coverage list', final()['errors'])
+        for i, row in enumerate(coverage, 1):
+            row.update(requirement_ids=[f'R{i}'], step_ids=['S1'], goal_ids=[f'G{i}'])
         payload['plan_coverage'] = coverage
+        payload['semantic_review'] = plan_review(draft)
+        self.assertIn('formal plan requires proposed plan.steps', final()['errors'])
+        self.assertIn('formal plan requires proposed goals.included', final()['errors'])
+        current['plan'] = dict(presented=False, steps=[dict(id='S1', action='实现歌词和音高编辑', status='pending')])
+        items = [dict(id=row['goal_ids'][0], criterion=row['expected'], source=row['source'], kind='changed')
+                 for row in coverage]
+        current['goals'] = dict(presented=False, included=items, excluded=[], evidence_map={})
+        current['goal_scope_baseline'] = dict(included=copy.deepcopy(items), excluded=[])
         payload['semantic_review'] = plan_review(draft, coverage_complete=False)
         failed = final()
         self.assertFalse(failed['ok'])
@@ -2071,6 +2309,8 @@ class ControlTests(unittest.TestCase):
         payload['semantic_review'] = plan_review(payload['draft_reply'], conditions_and_results_match=False)
         self.assertIn('discussion semantic review check failed: conditions_and_results_match', final()['errors'])
         payload['draft_reply'] = positive
+        payload['semantic_review'] = dict(plan_review(positive), actual_reply_reviewed=False)
+        self.assertIn('formal plan review must bind the complete reply', final()['errors'])
         payload['semantic_review'] = plan_review(positive)
         checked = final()
         self.assertTrue(checked['ok'])
@@ -2080,7 +2320,8 @@ class ControlTests(unittest.TestCase):
 
     def test_formal_plan_final_respects_revision_and_supplement_routes(self):
         reply = 'G1：拖动音高控制柄时，音高随拖动改变。'
-        coverage = [{'source': '实际用户要求', 'trigger': '拖动音高控制柄',
+        coverage = [{'source': '实际用户要求', 'requirement_ids': ['R1'], 'step_ids': ['S1'],
+                     'goal_ids': ['G1'], 'trigger': '拖动音高控制柄',
                      'expected': '音高随拖动改变'}]
         current = state(phase='planning', plan_requested=False, decisions=[],
                         plan={'presented': True, 'evidence': '原计划'},
@@ -2112,9 +2353,11 @@ class ControlTests(unittest.TestCase):
 
         supplement = dict(current, goals=None, status='blocked', wait_reason='只缺执行权限')
         self.assertIn('formal plan requires a nonempty plan_coverage list', final(supplement)['errors'])
+        self.assertIn('formal plan requires proposed goals.included', final(supplement, plan_coverage=coverage)['errors'])
+        supplement['goals'] = dict(current['goals'], presented=False, evidence_map={})
         self.assertTrue(final(supplement, plan_coverage=coverage)['ok'])
         independent = dict(supplement, independent_action='查询已有资料',
-                           independent_action_read_only=True,
+                           independent_action_read_only=True, independent_action_reviewed=True,
                            read_only_scope={'allowed_actions': ['查询已有资料'], 'source': '用户只读要求'})
         self.assertTrue(final(independent)['ok'])
         self.assertIn('formal plan draft conflicts with next action: continue_local',
@@ -2226,7 +2469,7 @@ class ControlTests(unittest.TestCase):
         s['plan']['steps'] = [{'id':'S1','action':'执行目标','status':'pending'}]
         s.update(analysis_complete=True, analysis_evidence='目标分析',
                  discussion_closed=True, discussion_closure_source='目标讨论闭合',
-                 execution_scope={'allowed_paths':['test'],'allowed_actions':['执行目标'],'source':'目标执行范围'},
+                 execution_scope={'actions_reviewed':True,'allowed_paths':['test'],'allowed_actions':['执行目标'],'source':'目标执行范围'},
                  execution_begun=True, execution_receipt='目标执行回执',
                  goal_tracking_mode='plan', goal_tracking_source='目标计划条目',
                  goal_tracking_confirmation_source='用户确认跟踪方式',
@@ -2307,6 +2550,7 @@ class ControlTests(unittest.TestCase):
         self.assertIn('goal evidence requires a verified observation: G2', controller.validate(s))
         self.assertEqual('repair_state', controller.route(s)['action'])
         s['goals']['evidence_map']['G2'] = [observed_evidence('组件测试原始输出')]
+        s['completion_report']['verified_goal_ids'].append('G2')
         self.assertEqual('complete', controller.route(s)['action'])
 
         s['goals']['evidence_map']['G2'][0].pop('subject')
@@ -2687,7 +2931,7 @@ class ControlTests(unittest.TestCase):
 
     def test_wait_does_not_hide_independent_work(self):
         s = state(status='wait_user', wait_reason='等待回答', wait_evidence='已发出问题',
-                  independent_action='检查已有资料', independent_action_read_only=True,
+                  independent_action='检查已有资料', independent_action_read_only=True, independent_action_reviewed=True,
                   read_only_scope={'allowed_actions': ['检查已有资料'], 'source': '用户只读要求'})
         self.assertEqual('检查已有资料', controller.route(s)['independent_action'])
 
@@ -2695,7 +2939,7 @@ class ControlTests(unittest.TestCase):
         s = state(phase='planning', status='blocked', wait_reason='执行权限不足',
                   plan={'presented':True, 'evidence':'已展示计划'},
                   gates={'plan':'用户确认计划','goals':None,'execution':None},
-                  independent_action='一起展示计划和目标', independent_action_read_only=True,
+                  independent_action='一起展示计划和目标', independent_action_read_only=True, independent_action_reviewed=True,
                   read_only_scope={'allowed_actions': ['一起展示计划和目标'], 'source': '本轮只读展示'})
         result = controller.route(s)
         self.assertEqual(('continue_local', '一起展示计划和目标', '执行权限不足'),
@@ -2724,7 +2968,7 @@ class ControlTests(unittest.TestCase):
 
     def test_blocked_temporary_request_waits_even_if_main_has_independent_action(self):
         s = state(status='blocked', wait_reason='原任务受阻', independent_action='展示目标',
-                  independent_action_read_only=True,
+                  independent_action_read_only=True, independent_action_reviewed=True,
                   read_only_scope={'allowed_actions': ['展示目标'], 'source': '用户只读要求'},
                   interruptions=[interruption(status='blocked', wait_reason='临时权限待处理')])
         result = controller.route(s)
@@ -3350,12 +3594,14 @@ class ControlTests(unittest.TestCase):
 
     def test_malformed_impact_review_is_reported(self):
         old=state(decisions=[{'id':'x','subject':'范围','status':'decided','value':'只读','source':'旧'}],gates={'plan':'旧授权','goals':None,'execution':None})
-        new=dict(old,decisions=[{'id':'x','subject':'范围','status':'decided','value':'写入','source':'新'}],impact_review={'reason':'已检查','retained':[{}]})
+        new=dict(old,decisions=[{'id':'x','subject':'范围','status':'decided','value':'写入','source':'新',
+                                 'meaning_revision':'新'}],impact_review={'reason':'已检查','retained':[{}]})
         self.assertIn('changed scope requires reviewing retained authorizations',controller.validate_transition(old,new))
 
     def test_transition_preserves_user_decision_source_and_pause(self):
         previous=state(status='paused',wait_reason='用户暂停',decisions=[{'id':'x','subject':'范围','status':'decided','value':'不删除','source':'用户旧要求'}])
-        current=dict(previous,status='continue',decisions=[{'id':'x','subject':'范围','status':'decided','value':'允许删除','source':'用户旧要求'}])
+        current=dict(previous,status='continue',decisions=[{'id':'x','subject':'范围','status':'decided',
+                     'value':'允许删除','source':'用户旧要求','meaning_revision':'用户明确修改'}])
         errors=controller.validate_transition(previous,current)
         self.assertIn('resuming paused task requires source',errors)
         self.assertIn('changed decision requires new source',errors)
@@ -3366,7 +3612,8 @@ class ControlTests(unittest.TestCase):
         old=state(phase='execution',plan={'presented':True,'evidence':'旧计划'},
                   decisions=[{'id':'scope','subject':'范围','status':'decided','value':'只读','source':'消息2'}],
                   gates={'plan':'消息2','goals':'消息2','execution':'消息2'})
-        new=dict(old,decisions=[{'id':'scope','subject':'范围','status':'decided','value':'写入','source':'消息3'}],gates=dict(old['gates']))
+        new=dict(old,decisions=[{'id':'scope','subject':'范围','status':'decided','value':'写入',
+                                 'source':'消息3','meaning_revision':'消息3'}],gates=dict(old['gates']))
         self.assertIn('changed scope requires reviewing retained authorizations',controller.validate_transition(old,new))
         new['impact_review']={'reason':'已有授权明确涵盖新范围','retained':['plan','goals','execution','subagents']}
         self.assertEqual([],controller.validate_transition(old,new))
@@ -3401,12 +3648,12 @@ class ControlTests(unittest.TestCase):
                                 'value':'方案甲','source':'用户委托标题措辞'}],
                     gates={'plan':'委托方案','goals':'确认目标','execution':'执行授权'})
         new = copy.deepcopy(old)
-        new['decisions'][0]['value'] = '方案乙'
+        new['decisions'][0].update(value='方案乙', meaning_revision='本轮委托方案', detail_source='本轮委托方案')
         self.assertTrue(controller.validate_transition(old, new))
         new['impact_review'] = {'reason':'仍仅调整标题措辞，原委托及其余授权均适用',
                                 'retained':list(controller.GATES)}
         self.assertEqual([], controller.validate_transition(old, new))
-        new['decisions'][0]['subject'] = '标题和正文'
+        new['decisions'][0].update(subject='标题和正文', status='decided', meaning_revision='扩大范围的来源')
         self.assertIn('changed decision requires new source', controller.validate_transition(old, new))
 
     def test_removed_decision_and_new_plan_need_sources_and_impact_review(self):
@@ -3602,7 +3849,7 @@ class ControlTests(unittest.TestCase):
             goals={'presented': True, 'evidence': '旧目标'},
         )
         current = copy.deepcopy(previous)
-        current['goals']['included'][0]['criterion'] = '已改变的验收结果'
+        current['goals']['included'][0].update(criterion='已改变的验收结果', meaning_revision='用户修改要求')
         payload = {'state': current, 'previous': previous}
         result = subprocess.run(
             [sys.executable, str(SCRIPT), 'next', '--state', '-'],
@@ -3648,16 +3895,16 @@ class ControlTests(unittest.TestCase):
         detail = result.pop('diagnostics')[0]
         self.assertEqual(original, result)
         self.assertEqual('discussion_handoff.approach_basis.source_quote', detail['field'])
-        self.assertIn('逐字摘自', detail['hint'])
+        self.assertIn('记录来源的含义', detail['hint'])
 
-    def test_full_draft_diagnostic_points_to_the_reviewed_hash(self):
+    def test_full_draft_diagnostic_points_to_the_review_attestation(self):
         result = {'ok': False, 'errors': ['discussion review must bind the complete reply']}
         original = copy.deepcopy(result)
         controller.add_error_diagnostics(result, state())
         detail = result.pop('diagnostics')[0]
         self.assertEqual(original, result)
-        self.assertEqual('discussion_handoff.semantic_review.reviewed_reply_sha256', detail['field'])
-        self.assertIn('正文改动后重新复核', detail['hint'])
+        self.assertEqual('discussion_handoff.semantic_review.actual_reply_reviewed', detail['field'])
+        self.assertIn('正文实质变化时重新复核', detail['hint'])
 
     def test_diagnostics_explain_wait_without_replacing_the_error(self):
         s = state(status='wait_user', wait_reason='等待回答')
@@ -3773,6 +4020,10 @@ class ControlTests(unittest.TestCase):
             with self.subTest(name=name):
                 s['goal_tracking_host_kind'] = 'task_list' if name in ('task list', 'duplicate task id', 'list packed into one') else 'aggregate'
                 s['goal_tracking_host_readback'] = returned
+                conflicts = [name] if name in ('summary', 'lost condition', 'added condition') else []
+                mapping = {'h1':['G1'], 'h2':['G2']} if name == 'task list' else {'h1':['G1','G2']}
+                s['host_review'] = dict(result='equivalent' if not conflicts else 'conflict',
+                                        differences=name, conflicts=conflicts, mapping=mapping)
                 result = controller.begin_execution(s, before_execution_confirmation(s))
                 self.assertEqual(accepted, result['ok'], result)
                 if not accepted:
@@ -3808,18 +4059,30 @@ class ControlTests(unittest.TestCase):
                                           superseded_by='新目标', replacement_goal_ids=[old_key])]
             s['goal_tracking_host_readback'] = [dict(host_id=old, objective='旧目标'),
                 dict(host_id=other, objective=current_key+'：'+current_key+'结果')]
+            s['host_review'] = dict(result='equivalent', differences='保留替代关系', conflicts=[],
+                                    mapping={old:[old_key], other:[current_key]})
             refresh_execution(s)
             s['superseded_goals'].append(dict(host_id=other, objective='已被更新的旧文本', source='用户变更',
                                                superseded_by='新目标', replacement_goal_ids=[current_key]))
             self.assertEqual([], controller.validate(s))
             s['goal_tracking_host_readback'][1]['objective'] = '其他条目正文不符'
+            s['host_review']['conflicts'] = ['第二项与实物不符']
             self.assertTrue(any('readback' in e for e in controller.validate(s)))
+
+            s['goal_tracking_host_readback'][1]['objective'] = current_key + ': ' + current_key + '结果'
+            s['host_review'] = dict(result='equivalent', differences='仅分隔符变化', conflicts=[],
+                                    mapping={old:[old_key], other:[current_key]})
+            self.assertEqual([], controller.validate(s))
+            s['host_review']['mapping'][old] = [current_key]
+            self.assertTrue(controller.validate(s))
+            s.pop('host_review')
 
     def test_scope_change_after_real_begin_allows_only_readonly_acceptance(self):
         s = state(phase='execution', decisions=[], plan={'presented': True,'evidence':'计划'},
                   goals={'presented':True,'evidence':'原目标'}, goal_tracking_mode='host',
                   goal_tracking_host_kind='aggregate', goal_tracking_host_id='h',
                   goal_tracking_host_receipt='原回执',
+                  host_review=dict(result='equivalent', differences='无', conflicts=[], mapping={'h':['G1']}),
                   goal_tracking_host_readback=[dict(host_id='h',objective='G1：测试约定的目标')],
                   gates={'plan':'确认','goals':'原确认','execution':'授权','subagents':'未启用'})
         s.pop('execution_begun')
@@ -3834,7 +4097,7 @@ class ControlTests(unittest.TestCase):
                  host_goal_sync='stale',
                  superseded_goals=[dict(host_id='h',objective='G1：测试约定的目标',source='用户澄清',superseded_by='当前口径')],
                  impact_review={'reason':'用户收窄，保留未变授权','retained':['plan','execution','subagents']})
-        s['goals']['included'][0]['criterion'] = '已确认的新口径'
+        s['goals']['included'][0].update(criterion='已确认的新口径', meaning_revision='用户收窄')
         s['goal_scope_baseline']['included'] = copy.deepcopy(s['goals']['included'])
         s['gates']['goals'] = '用户新确认'
         s['gates']['execution'] = '用户仅要求按新口径验收现有产物'
@@ -3911,7 +4174,7 @@ class ControlTests(unittest.TestCase):
                 self.assertIn(error, result['errors'])
                 self.assertNotIn('execution_receipt', result)
         changed = copy.deepcopy(shown)
-        changed['plan']['steps'][0]['action'] = '展示过的不同步骤'
+        changed['plan']['steps'][0].update(action='展示过的不同步骤', meaning_revision='用户修改要求')
         result = controller.begin_execution(current, changed)
         self.assertIn('first begin requires the same plan and goals as previously presented', result['errors'])
         still_limited = dict(current, scope_limited=True, scope_limited_source='用户说只看计划')
@@ -4052,7 +4315,7 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(0, p.returncode, p.stdout)
         result = json.loads(p.stdout)
         self.assertTrue(result['ok'])
-        self.assertRegex(result['execution_receipt'], r'^[0-9a-f]{64}$')
+        self.assertEqual(result['execution_receipt']['plan']['steps'][0]['id'], 'S1')
 
     def test_execution_receipt_must_match_current_authorization(self):
         s = state(
@@ -4067,7 +4330,7 @@ class ControlTests(unittest.TestCase):
                 'subagents': '用户选择不开启',
             },
         )
-        s['execution_receipt'] = '0' * 64
+        s['execution_receipt'] = {'task_id': 'other'}
         self.assertIn(
             'execution_receipt does not match current authorization',
             controller.validate(s),
@@ -4220,7 +4483,7 @@ class ControlTests(unittest.TestCase):
             status='blocked',
             wait_reason='等待用户决定',
             independent_action='修改业务文件',
-            independent_action_read_only=True,
+            independent_action_read_only=True, independent_action_reviewed=False,
             read_only_scope={'allowed_actions': ['查看资料'], 'source': '用户只读要求'},
         )
         self.assertEqual('repair_state', controller.route(s)['action'])
@@ -4239,10 +4502,10 @@ class ControlTests(unittest.TestCase):
             },
         )
         s['plan']['steps'] = [{'id': 'S1', 'action': '修改业务文件', 'status': 'pending'}]
-        s['execution_scope']['allowed_actions'] = ['查看资料']
+        s['execution_scope'].update(allowed_actions=['查看资料'], actions_reviewed=False)
         refresh_execution(s)
         self.assertIn(
-            'plan.steps[0] action is not in execution_scope.allowed_actions',
+            'review legacy allowed_actions against the authorized steps and record actions_reviewed',
             controller.validate(s),
         )
 
@@ -4316,16 +4579,28 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
         s['execution_scope']['allowed_actions'] = ['第一步', '第二步']
         return refresh_execution(s)
 
+    def test_restore_original_begin_keeps_progress_without_granting_a_new_start(self):
+        original = self.execution()
+        old = dict(original, execution_receipt='旧版回执', status='paused', wait_reason='用户暂停')
+        proof = dict(task_id=old['task_id'], begin_source='原开工事件', grant_and_progress_verified=True)
+        code, result = self.cli('recover-receipt', dict(state=old, recovery=proof))
+        self.assertEqual(0, code, result)
+        self.assertEqual(result['state'], dict(original, status='paused', wait_reason='用户暂停'))
+        for invalid in ({}, dict(proof, task_id='other'), dict(proof, grant_and_progress_verified=False)):
+            self.assertFalse(controller.recover_receipt(old, invalid)['ok'])
+        self.assertFalse(controller.recover_receipt(dict(old, authorization_evidence={}), proof)['ok'])
+        self.assertFalse(controller.recover_receipt(original, proof)['ok'])
+
     def test_blocked_execution_can_only_offer_the_current_ready_step(self):
         previous = self.execution()
         previous['plan']['steps'][0] = {'id': 'S1', 'action': '第一步', 'status': 'in_progress'}
         blocked = dict(previous, status='blocked', wait_reason='另一个外部事项受阻',
-                       independent_action='第二步')
+                       independent_action='第二步', independent_step_id='S2', independent_action_reviewed=True)
         code, result = self.cli('next', {'previous': previous, 'state': blocked})
         self.assertEqual(0, code, result)
         self.assertEqual('blocked', result['action'])
 
-        blocked['independent_action'] = '第一步'
+        blocked.update(independent_action='第一步', independent_step_id='S1')
         code, result = self.cli('next', {'previous': previous, 'state': blocked})
         self.assertEqual(0, code, result)
         self.assertEqual('continue_local', result['action'])
@@ -4439,7 +4714,7 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
             {'path': [key], 'value': value}
             for key, value in current.items() if value != old.get(key)
         ] + [{'path': ['execution_receipt'], 'remove': True}]
-        current['plan']['steps'][1]['action'] = '修订后的第二步'
+        current['plan']['steps'][1].update(action='修订后的第二步', meaning_revision='用户修改要求')
         current['plan']['evidence'] = '修订计划已展示'
         current['execution_scope'].update(allowed_actions=['第一步', '修订后的第二步'], source='用户授权修订范围')
         current['gates'].update(plan='用户确认修订计划', execution='用户授权修订范围')
@@ -4448,6 +4723,7 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
                        impact_review={'reason': '只改第二步做法，目标及子代理设置不变',
                                       'retained': ['goals', 'subagents']})
         changes += [
+            {'path': ['plan', 'steps', 1, 'meaning_revision'], 'value': '用户修改要求'},
             {'path': ['plan', 'steps', 1, 'action'], 'value': '修订后的第二步'},
             {'path': ['plan', 'evidence'], 'value': current['plan']['evidence']},
             {'path': ['execution_scope'], 'value': current['execution_scope']},
@@ -4511,6 +4787,7 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
         self.assertTrue(result['ok'])
         self.assertNotIn('state', result)
         metadata['draft_reply'] = '你要继续等吗？'
+        metadata['discussion_handoff']['semantic_review']['checks']['no_user_question'] = False
         self.assertEqual(1, self.cli('final', {**payload, **metadata})[0])
 
     def test_incremental_begin_returns_json_for_a_malformed_plan(self):
@@ -4599,7 +4876,7 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
         code, routed = self.cli('next', {'previous': old, 'state': old})
         self.assertEqual(0, code, routed)
         self.assertEqual('验收当前设备界面', routed['next_action'])
-        completed = dict(old, status='complete', completion_evidence='已交付')
+        completed = dict(old, status='complete', current_product='构建1', completion_evidence=delivery_event('已交付'))
         code, blocked = self.cli('check', {'previous': old, 'state': completed})
         self.assertEqual(1, code, blocked)
         self.assertIn('unresolved operation prevents completion', blocked['errors'])
@@ -4621,7 +4898,7 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
         self.assertEqual('complete', reclassified['action'])
         failed = copy.deepcopy(old)
         failed['operations'][0].update(status='failed', evidence='原回归失败回执')
-        dismissed = dict(copy.deepcopy(failed), status='complete', completion_evidence='已交付')
+        dismissed = dict(copy.deepcopy(failed), status='complete', current_product='构建1', completion_evidence=delivery_event('已交付'))
         dismissed['operations'][0]['blocks_completion'] = False
         for previous in (old, failed):
             code, blocked = self.cli('next', {'previous': previous, 'state': dismissed})
@@ -4635,12 +4912,43 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
         old['operations'][0]['blocks_next'] = True
         self.assertEqual('check_operation', controller.route(old)['action'])
         waiting = dict(old, status='wait_tool', wait_reason='原回归仍运行',
-                       independent_action='验收当前设备界面', independent_action_read_only=True,
+                       independent_action='验收当前设备界面', independent_action_read_only=True, independent_action_reviewed=True,
                        read_only_scope={'allowed_actions': ['验收当前设备界面'], 'source': '用户授权验证'})
         code, routed = self.cli('next', {'previous': old, 'state': waiting})
         self.assertEqual(0, code, routed)
         self.assertEqual('wait_tool', routed['action'])
         self.assertEqual('验收当前设备界面', routed['independent_action'])
+
+    def test_lossless_transfer_preserves_execution_without_new_user_choice(self):
+        old = self.execution()
+        old.update(goal_tracking_mode='host', goal_tracking_host_id='h',
+                   goal_tracking_host_kind='aggregate', goal_tracking_host_receipt='回执',
+                   host_review=dict(result='equivalent', differences='无', conflicts=[], mapping={'h':['G1']}),
+                  goal_tracking_host_readback=[{'host_id':'h', 'objective':'G1：测试约定的目标'}])
+        refresh_execution(old)
+        current = self.renewal(old)
+        current.pop('goal_tracking_confirmation_source')
+        current.update(execution_reset_source='能力查询回执',
+                       tracking_transfer=dict(from_mode='host', to_mode='conversation', reason='restricted',
+                                              notice='已说明限制', notice_index=1, transfer_index=2,
+                                              preserved_state='原目标映射与进度', lossless=True, conflicts=[]))
+        result = controller.begin_execution(current, old)
+        self.assertTrue(result['ok'], result)
+        self.assertNotEqual(result['execution_receipt'], old['execution_receipt'])
+        installed = dict(current, execution_begun=True, execution_receipt=result['execution_receipt'])
+        reused = dict(current, goal_tracking_mode='plan', execution_reset_source='切换计划')
+        self.assertFalse(controller.begin_execution(reused, installed)['ok'])
+        reused['tracking_transfer'] = dict(current['tracking_transfer'], from_mode='conversation', to_mode='plan')
+        self.assertFalse(controller.begin_execution(reused, installed)['ok'])
+        reused['tracking_transfer']['notice'] = '新通知'
+        self.assertTrue(controller.begin_execution(reused, installed)['ok'])
+        for key, value in [('reason','missing_permission'), ('conflicts',['冲突']), ('lossless',False), ('notice',''),
+                           ('notice_index',2), ('transfer_index',0), ('notice_index',True)]:
+            bad = copy.deepcopy(current)
+            bad['tracking_transfer'][key] = value
+            result = controller.begin_execution(bad, old)
+            self.assertFalse(result['ok'])
+            self.assertFalse(any('confirmation source' in e for e in result['errors']))
 
     def test_host_failure_fallback_renews_receipt_and_continues_remaining_step(self):
         old = self.execution()
@@ -4648,7 +4956,8 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
             goal_tracking_mode='host', goal_tracking_host_id='host-1',
             goal_tracking_host_receipt='原宿主实际创建回执',
             goal_tracking_host_kind='aggregate',
-            goal_tracking_host_readback=[{'host_id': 'host-1', 'objective': 'G1：测试约定的目标'}],
+            host_review=dict(result='equivalent', differences='无', conflicts=[], mapping={'host-1':['G1']}),
+                  goal_tracking_host_readback=[{'host_id': 'host-1', 'objective': 'G1：测试约定的目标'}],
         )
         refresh_execution(old)
         current = self.renewal(old)
@@ -4711,7 +5020,7 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
         old = self.execution()
         current = self.renewal(old)
         current['plan'].update(evidence='修订计划已展示')
-        current['plan']['steps'][1]['action'] = '修订后的第二步'
+        current['plan']['steps'][1].update(action='修订后的第二步', meaning_revision='用户修改要求')
         current['execution_scope'].update(allowed_actions=['第一步', '修订后的第二步'], source='用户授权修订范围')
         current['gates'].update(plan='用户确认修订计划', execution='用户授权修订范围')
         authorization_fixture(current)
@@ -4737,6 +5046,34 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
         self.assertEqual('修订后的第二步', controller.route(current)['next_action'])
         self.assertEqual(old['plan']['steps'][0], current['plan']['steps'][0])
 
+    def test_renewal_requires_distinct_messages_not_new_annotations(self):
+        old = self.execution()
+        current = self.renewal(old)
+        current['execution_scope']['allowed_paths'].append('另一目录')
+        current['execution_scope']['source'] += '（扩大范围）'
+        current['plan']['evidence'] += '（修订展示）'
+        current['gates'].update(plan='确认修订', execution=old['gates']['execution'] + '：新说明')
+        current.update(plan_revision_source='修订范围',
+                       impact_review={'reason': '仅变更写入范围', 'retained': ['goals', 'subagents']})
+        authorization_fixture(current)
+        result = controller.begin_execution(current, old)
+        self.assertNotIn('execution_receipt', result)
+        self.assertIn('begin requires a new user execution confirmation after presentation', result['errors'])
+        self.assertIn('renewed begin requires new presentation evidence for changed plan', result['errors'])
+        self.assertIn('changed execution_scope requires a new source', result['errors'])
+        current['plan']['evidence'] = 'M2（修订展示）'
+        for source in [*old['gates'].values(), old['plan']['evidence'], old['goals']['evidence']]:
+            with self.subTest(source=source):
+                current['execution_scope']['source'] = current['gates']['execution'] = source
+                authorization_fixture(current)
+                result = controller.begin_execution(current, old)
+                self.assertIn('begin requires a new user execution confirmation after presentation', result['errors'])
+                self.assertNotIn('execution_receipt', result)
+        current['execution_scope']['source'] = current['gates']['execution'] = 'M3（授权）'
+        authorization_fixture(current)
+        result = controller.begin_execution(current, old)
+        self.assertTrue(result['ok'], result)
+
     def test_widening_write_scope_requires_revised_plan_presentation(self):
         old = self.execution()
         current = self.renewal(old)
@@ -4755,7 +5092,7 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
                 if problem == 'missing_previous':
                     old = None
                 elif problem == 'bad_receipt':
-                    old['execution_receipt'] = '0' * 64
+                    old['execution_receipt'] = {'task_id': 'other'}
                 elif problem == 'no_reset':
                     current.pop('execution_reset_source')
                 elif problem == 'different_task':
@@ -4774,7 +5111,7 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
                 refresh_execution(old)
                 current = self.renewal(old)
                 current['plan']['evidence'] = '修订计划已展示'
-                current['plan']['steps'][2]['action'] = '第三步新实现'
+                current['plan']['steps'][2].update(action='第三步新实现', meaning_revision='用户修改要求')
                 current['execution_scope'].update(allowed_actions=['第一步', '第二步', '第三步新实现'],
                                                   source='用户授权修订范围')
                 current['gates'].update(plan='用户确认修订计划', execution='用户授权修订范围')
@@ -4797,7 +5134,7 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
                 if problem == 'invented_done':
                     current['plan']['steps'][1].update(status='done', evidence='没有原进度支持')
                 elif problem == 'changed_action':
-                    current['plan']['steps'][0]['action'] = '另一个动作'
+                    current['plan']['steps'][0].update(action='另一个动作', meaning_revision='用户改计划')
                     current['execution_scope']['allowed_actions'][0] = '另一个动作'
                     current['plan']['evidence'] = '用户新确认的计划'
                     current['plan_revision_source'] = '用户改计划'
@@ -4870,7 +5207,7 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
             {'status': 'blocked'},
             {'plan_requested': True},
             {'interruptions': [interruption()]},
-            {'independent_action': '读取独立资料', 'independent_action_read_only': True,
+            {'independent_action': '读取独立资料', 'independent_action_read_only': True, 'independent_action_reviewed': True,
              'read_only_scope': {'allowed_actions': ['读取独立资料']}},
             {'operations': [dict(id='op1', reference='原作业', status='failed', evidence='失败回执',
                                  side_effect=False, blocks_next=True)]},

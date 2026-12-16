@@ -9,7 +9,6 @@ sys.dont_write_bytecode = True
 
 import argparse
 from copy import deepcopy
-import hashlib
 import json
 import re
 from pathlib import Path
@@ -36,7 +35,7 @@ GUIDANCE = {
         '用户明确限制只展示其中一项时，禁止单独展示，必须说明同轮展示要求并等待用户调整范围。'
         '首次正式展示前，必须核实用户已对实际发出的收口问题明确作出肯定答复。'
         '必须先读取或复用本 skill 的 references/planning.md、references/goals.md 及 references/templates.md 的目标草案章节，'
-        '按方法核对正文和状态，并调用 final 检查实际正文及 plan_coverage。符合展示条件时必须一起展示正式计划和目标，二者同轮送达。'
+        '在状态中登记拟展示的 plan.steps、goals.included 和 goal_scope_baseline，调用 final 检查实际正文及 plan_coverage 的 requirement_ids、step_ids 和 goal_ids。符合展示条件时必须一起展示正式计划和目标，二者同轮送达。'
         '展示不等于确认或执行授权。内容尚无有效确认时，禁止提供执行选项。'
         '用户明确本轮不执行时，必须将确认限定在尚缺的计划或目标内容。禁止问“是否按计划执行”或承诺“确认后就开始”。'
         '开始执行前，必须另行取得用户对已展示内容的明确执行授权。用户后续明确授权时，必须沿用有效确认继续，禁止重复询问。'
@@ -75,7 +74,8 @@ GUIDANCE = {
         '禁止将 excluded 计入完成。证据不足时必须保持未完成。'
     ),
     'repair_state': (
-        '必须修正状态结构。旧目标必须补录 included、excluded、evidence_map 和 goal_scope_baseline 后再继续。'
+        '按 errors 指出的具体问题回查原始记录，只修正有依据的字段。来源未通过时先核对实际消息和编号。'
+        '仅当旧目标缺少 included、excluded、evidence_map 或 goal_scope_baseline 时，才需补录对应缺项。'
         '若用户明确要求结束或完成但仍有未验证项，必须先设置 completion_basis:user_requested，记录用户来源、completion_report 和 unverified_goals，再重试。'
         '禁止将用户结束要求视为验收或宣称未验证项已经验证。'
     ),
@@ -91,7 +91,7 @@ GUIDANCE = {
                    '有依赖时须先核对前序结果，再串行交接。标记当前步骤完成前须取得实际结果和证据。禁止提前开始或勾选后续步骤。'),
     'continue_step': '必须继续当前进行中的编号步骤。进入下一步前必须完成该步骤并核对证据。',
     'step_blocked': '当前步骤受阻。必须先说明已完成部分、失败原因和是否影响后续步骤。禁止跳过该步骤。',
-    'steps_complete': '所有编号步骤已完成。必须进入验证与审查，禁止继续做未列入计划的新业务动作。',
+    'steps_complete': '所有编号步骤已完成。必须进入验证与审查，按实际填写 execution_occurred，禁止继续做未列入计划的新业务动作。',
     'continue_analysis': ('继续补充事实、核对范围和发现真取舍。在适用授权与宿主能力内，优先评估能独立产出有效证据的只读调查分工。'
                           '复杂任务可安排独立的讨论审查员。禁止在分析阶段开始实施或写入业务文件。'),
 }
@@ -138,7 +138,7 @@ TOOL_WAIT_REVIEW_CHECKS = (
 
 
 def make_resume_point(parent):
-    keys = ('id', 'phase', 'status', 'next_action', 'wait_reason', 'wait_evidence')
+    keys = ('id', 'phase', 'status', 'next_action', 'action_revision', 'wait_reason', 'wait_evidence')
     return {key: parent[key] for key in keys if key in parent}
 
 
@@ -317,11 +317,39 @@ def evidence_record_errors(record):
     return errors
 
 
-def has_goal_evidence(records):
-    return isinstance(records, list) and any(not evidence_record_errors(record) for record in records)
+def evidence_goal(goals, item):
+    # Old authorizations keep their original criteria. The index only partitions evidence.
+    index = goals.get('evidence_conditions')
+    if isinstance(index, dict) and item['id'] in index and 'conditions' not in item:
+        return dict(item, conditions=index[item['id']])
+    return item
 
 
-def validate_goal_scope(goals, require_completion_evidence=False, allow_empty_included=False):
+def has_goal_evidence(records, goal, product):
+    """Only current, resolved observations can support a pass. Truth is reviewed at source."""
+    if not isinstance(records, list) or not records or not nonempty_text(product):
+        return False
+    conditions = goal.get('conditions', {goal['id']: goal.get('criterion')})
+    if not isinstance(conditions, dict) or not conditions:
+        return False
+    covered = set()
+    for row in records:
+        if (evidence_record_errors(row) or row.get('result') != 'pass'
+                or row.get('product') != product or not nonempty_text(row.get('action'))):
+            return False
+        ids = row.get('condition_ids', [goal['id']] if 'conditions' not in goal else [])
+        if not valid_ids(ids) or not set(ids) <= conditions.keys():
+            return False
+        covered.update(ids)
+    return covered == conditions.keys()
+
+
+def valid_ids(ids):
+    return (isinstance(ids, list) and bool(ids) and all(map(nonempty_text, ids))
+            and len(ids) == len(set(ids)))
+
+
+def validate_goal_scope(goals, require_completion_evidence=False, allow_empty_included=False, product=None):
     """Validate the goal scope and verify every included goal has evidence before completion."""
     errors = []
     included = goals.get('included')
@@ -353,10 +381,26 @@ def validate_goal_scope(goals, require_completion_evidence=False, allow_empty_in
             all_ids.add(ident)
         if not isinstance(item.get('kind'), str) or item.get('kind') not in GOAL_KINDS:
             errors.append(label + ' kind must be changed or associated')
+        if 'conditions' in item:
+            conditions = item['conditions']
+            if (not isinstance(conditions, dict) or not conditions or
+                    any(not nonempty_text(k) or not nonempty_text(v) for k, v in conditions.items())):
+                errors.append(label + ' conditions must map IDs to required results')
         for key in ('criterion', 'source'):
             value = item.get(key)
             if not isinstance(value, str) or not value.strip():
                 errors.append(label + ' ' + key + ' required')
+
+    partitions = goals.get('evidence_conditions', {})
+    if not isinstance(partitions, dict) or not partitions.keys() <= included_ids:
+        errors.append('evidence_conditions must use included goal IDs')
+    else:
+        for ident, conditions in partitions.items():
+            if (not isinstance(conditions, dict) or not conditions
+                    or any(not nonempty_text(k) or not nonempty_text(v) for k, v in conditions.items())
+                    or any(isinstance(item, dict) and item.get('id') == ident and 'conditions' in item
+                           for item in included)):
+                errors.append('invalid or duplicate evidence_conditions: ' + ident)
 
     for index, item in enumerate(excluded):
         label = 'goals.excluded[' + str(index) + ']'
@@ -391,13 +435,57 @@ def validate_goal_scope(goals, require_completion_evidence=False, allow_empty_in
                 )
 
     if require_completion_evidence:
-        for ident in sorted(included_ids):
+        if not nonempty_text(product):
+            errors.append('completion requires current_product')
+        for goal in included:
+            if not isinstance(goal, dict) or not nonempty_text(goal.get('id')):
+                continue
+            ident = goal['id']
             references = evidence_map.get(ident)
             if not references:
                 errors.append('goal evidence missing: ' + ident)
-            elif not has_goal_evidence(references):
+            elif not has_goal_evidence(references, evidence_goal(goals, goal), product):
                 errors.append('goal evidence requires a verified observation: ' + ident)
     return errors
+
+
+def completion_review_errors(s):
+    scope = s.get('execution_scope')
+    scope = scope if isinstance(scope, dict) else {}
+    policy = scope.get('subagent_policy')
+    required = s.get('independent_review_required_source') or scope.get('independent_review_required_source')
+    enabled = isinstance(policy, dict) and policy.get('review') == 'enabled'
+    if s.get('execution_begun') and not isinstance(policy, dict):
+        evidence = s.get('authorization_evidence')
+        original = evidence.get('subagents') if isinstance(evidence, dict) else None
+        if not isinstance(original, dict) or original.get('decision') not in ('enabled', 'disabled'):
+            return ['recover original independent review decision before completion']
+        enabled = original['decision'] == 'enabled'
+    if not required and s.get('completion_basis') == 'user_requested':
+        if enabled and not nonempty_text(s.get('review_gap_source')):
+            return ['user-requested close must record actual review status in review_gap_source']
+        return []
+    if not required and not enabled and 'independent_review_evidence' not in s:
+        return []
+    review = s.get('independent_review_evidence')
+    if (not isinstance(review, dict) or not nonempty_text(s.get('current_product'))
+            or review.get('product') != s['current_product'] or review.get('open_issues') != []
+            or not all(nonempty_text(review.get(k)) for k in ('reviewer', 'source', 'coverage'))):
+        return ['completion requires independent review evidence for current product and no open issues']
+    if review.get('result') == 'pass' and review['reviewer'] != 'main':
+        ident = review.get('operation_id')
+        operation = operations_by_id(s).get(ident) if nonempty_text(ident) else None
+        if (not operation or operation.get('status') != 'succeeded'
+                or operation.get('evidence') != review['source']
+                or operation.get('product') != review['product']
+                or operation.get('reviewer') != review['reviewer']
+                or operation.get('review_result') != 'pass'):
+            return ['independent review must match the completed operation and product']
+        return []
+    if (not required and enabled and review.get('result') == 'main_fallback_pass'
+            and review['reviewer'] == 'main' and nonempty_text(review.get('unavailable_source'))):
+        return []
+    return ['independent review unresolved or incomplete']
 
 
 def validate_completion_accounting(s, goals):
@@ -441,7 +529,9 @@ def validate_completion_accounting(s, goals):
         evidence_map = goals.get('evidence_map')
         if not isinstance(evidence_map, dict):
             evidence_map = {}
-        missing = [ident for ident in sorted(included_ids) if not has_goal_evidence(evidence_map.get(ident))]
+        missing = [goal['id'] for goal in included_items if isinstance(goal, dict)
+                   and nonempty_text(goal.get('id')) and not has_goal_evidence(
+                       evidence_map.get(goal['id']), evidence_goal(goals, goal), s.get('current_product'))]
         missing_unverified = set(missing) - seen
         if missing_unverified:
             errors.append(
@@ -468,6 +558,12 @@ def validate_completion_accounting(s, goals):
                 errors.append('completion_report.unverified_goal_ids must match unverified_goals')
     elif unverified:
         errors.append('unverified goals require user_requested completion')
+    elif s.get('status') == 'complete' and 'completion_report' in s:
+        report = s['completion_report']
+        if (not isinstance(report, dict) or report.get('unverified_goal_ids') != []
+                or not valid_ids(report.get('verified_goal_ids'))
+                or set(report['verified_goal_ids']) != included_ids):
+            errors.append('completion_report must match all passed goals')
     return errors
 
 
@@ -581,6 +677,43 @@ def validate_user_requested_steps(s, plan):
     return errors
 
 
+def host_draft(s):
+    items = s['goals']['included']
+    if not isinstance(items, list) or not items:
+        raise ValueError('missing included goals')
+    rows = {}
+    for item in items:
+        if (not isinstance(item, dict) or not nonempty_text(item.get('id'))
+                or not nonempty_text(item.get('criterion')) or item['id'] in rows):
+            raise ValueError('unique goal IDs and criteria required')
+        rows[item['id']] = item['id'] + '：' + item['criterion'].replace('\r\n', '\n').strip()
+    return {'aggregate': '\n'.join(rows.values()), 'task_list': rows}
+
+
+def reviewed_host_mapping(s, texts, blocks, stale):
+    review = s.get('host_review')
+    if (not isinstance(review, dict) or review.get('result') != 'equivalent'
+            or not nonempty_text(review.get('differences')) or review.get('conflicts') != []):
+        return False
+    mapping = review.get('mapping')
+    if not isinstance(mapping, dict) or mapping.keys() != texts.keys():
+        return False
+    seen = set()
+    for host, ids in mapping.items():
+        old = stale.get(host)
+        if old:
+            if (ids != old.get('replacement_goal_ids') or not isinstance(ids, list)
+                    or (ids and not valid_ids(ids)) or seen.intersection(ids)):
+                return False
+            seen.update(ids)
+            continue
+        if (not nonempty_text(texts[host]) or not valid_ids(ids) or seen.intersection(ids)
+                or (s['goal_tracking_host_kind'] == 'task_list' and len(ids) != 1)):
+            return False
+        seen.update(ids)
+    return seen == blocks.keys()
+
+
 def host_objectives_match(s, host_id, allow_superseded=False):
     """Compare readback, not requested text. A superseded mapping is for acceptance only."""
     goals = s.get('goals')
@@ -589,12 +722,10 @@ def host_objectives_match(s, host_id, allow_superseded=False):
     rows = s.get('goal_tracking_host_readback')
     if mode not in ('aggregate', 'task_list') or not isinstance(items, list):
         return False
-    blocks = {}
-    for item in items:
-        if not isinstance(item, dict) or not all(isinstance(item.get(k), str) and item[k].strip()
-                                                for k in ('id', 'criterion')):
-            return False
-        blocks[item['id']] = item['id'] + '：' + item['criterion'].replace('\r\n', '\n').strip()
+    try:
+        blocks = host_draft(s)['task_list']
+    except ValueError:
+        return False
     stale = {}
     old = s.get('superseded_goals')
     if allow_superseded and s.get('host_goal_sync') in ('stale', 'unavailable') and isinstance(old, list):
@@ -615,29 +746,22 @@ def host_objectives_match(s, host_id, allow_superseded=False):
         texts[ident] = objective.replace('\r\n', '\n').strip()
     if host_id not in texts or not blocks:
         return False
-    if mode == 'aggregate':
-        return len(texts) == 1 and texts[host_id] == '\n'.join(blocks.values())
-    expected = {v: k for k, v in blocks.items()}
-    unresolved = set(blocks)
-    pending = []
-    for ident, text in texts.items():
-        key = expected.get(text)
-        if key in unresolved:
-            unresolved.remove(key)
-        else:
-            pending.append((ident, text))
-    for ident, text in pending:
-        old_goal = stale.get(ident)
-        if not old_goal or not isinstance(old_goal.get('objective'), str) or text != old_goal['objective'].strip():
-            return False
-        targets = old_goal.get('replacement_goal_ids')
-        if not isinstance(targets, list):
-            return False
-        for key in targets:
-            if not isinstance(key, str) or key not in unresolved:
-                return False
-            unresolved.remove(key)
-    return not unresolved
+    return ((mode != 'aggregate' or len(texts) == 1)
+            and all(texts.values()) and reviewed_host_mapping(s, texts, blocks, stale))
+
+
+def lossless_tracking(s):
+    transfer = s.get('tracking_transfer')
+    return (s.get('goal_tracking_mode') in GOAL_TRACKING_FALLBACK_MODES
+            and isinstance(transfer, dict) and transfer.get('reason') in ('unsupported', 'unavailable', 'restricted')
+            and transfer.get('from_mode') in ('host', 'plan', 'conversation', 'unavailable')
+            and transfer.get('to_mode') == s.get('goal_tracking_mode')
+            and transfer['from_mode'] != transfer['to_mode']
+            and all(nonempty_text(transfer.get(k)) for k in ('notice', 'preserved_state'))
+            and type(transfer.get('notice_index')) is int and type(transfer.get('transfer_index')) is int
+            and 0 <= transfer['notice_index'] < transfer['transfer_index']
+            and transfer.get('lossless') is True and transfer.get('conflicts') == []
+            and nonempty_text(s.get('goal_tracking_fallback_evidence')))
 
 
 def validate_goal_tracking(s, allow_superseded=False):
@@ -649,7 +773,9 @@ def validate_goal_tracking(s, allow_superseded=False):
         errors.append('goal_tracking_mode must be host, plan, conversation, or unavailable')
     if not isinstance(source, str) or not source.strip():
         errors.append('goal_tracking_source required')
-    if not isinstance(confirmation, str) or not confirmation.strip():
+    if 'tracking_transfer' in s and not lossless_tracking(s):
+        errors.append('tracking_transfer requires lossless fallback with notice_index before transfer_index')
+    if not nonempty_text(confirmation) and 'tracking_transfer' not in s:
         errors.append('goal_tracking_confirmation_source required')
     if mode == 'host':
         host_id = s.get('goal_tracking_host_id')
@@ -659,7 +785,7 @@ def validate_goal_tracking(s, allow_superseded=False):
         if not isinstance(host_receipt, str) or not host_receipt.strip():
             errors.append('host goal tracking requires goal_tracking_host_receipt')
         if not host_objectives_match(s, host_id, allow_superseded):
-            errors.append('host goal readback must match confirmed goal IDs and criteria; read the actual host objective')
+            errors.append('host goal readback must match confirmed goal IDs and criteria; check host_review mapping, result, differences (nonempty text) and conflicts against the actual readback')
 
     elif mode in GOAL_TRACKING_FALLBACK_MODES:
         reason = s.get('goal_tracking_fallback_reason')
@@ -728,13 +854,15 @@ def validate_execution_entry(s):
             errors.append('execution_scope.allowed_actions requires nonempty actions')
         else:
             steps = s.get('plan', {}).get('steps', []) if isinstance(s.get('plan'), dict) else []
-            if isinstance(steps, list):
-                for index, step in enumerate(steps):
-                    if (isinstance(step, dict) and isinstance(step.get('action'), str) and
-                            step['action'] not in allowed_actions):
-                        errors.append(
-                            'plan.steps[' + str(index) + '] action is not in execution_scope.allowed_actions'
-                        )
+            binding = scope.get('step_actions')
+            if 'step_actions' in scope and (not isinstance(binding, dict) or not isinstance(steps, list)
+                    or not all(isinstance(x, dict) and nonempty_text(x.get('id')) for x in steps)
+                    or set(binding) != {x['id'] for x in steps}
+                    or not all(nonempty_text(value) for value in binding.values())
+                    or set(binding) != set(allowed_actions)):
+                errors.append('step_actions must bind each allowed step ID to its confirmed action')
+            elif 'step_actions' not in scope and scope.get('actions_reviewed') is not True:
+                errors.append('review legacy allowed_actions against the authorized steps and record actions_reviewed')
         if (not isinstance(scope.get('source'), str) or
                 not scope['source'].strip()):
             errors.append('execution_scope.source required')
@@ -751,78 +879,78 @@ def validate_execution_entry(s):
         if 'independent_review_required_source' in scope and (
                 not isinstance(required_review, str) or not required_review.strip()):
             errors.append('required independent review needs an applicable rule source')
-        if required_review and s.get('status') == 'complete':
-            review = s.get('independent_review_evidence')
-            if (not isinstance(review, dict) or set(review) != {'reviewer', 'source'}
-                    or any(not isinstance(value, str) or not value.strip() for value in review.values())):
-                errors.append('completion requires evidence from an independent reviewer')
-
     if s.get('execution_begun') is True:
         receipt = s.get('execution_receipt')
-        if not isinstance(receipt, str) or not receipt.strip():
+        if not receipt:
             errors.append('execution_begun requires execution_receipt')
-        elif not re.fullmatch(r'[0-9a-f]{64}', receipt):
-            errors.append('execution_receipt must be a sha256 value')
         elif receipt != execution_receipt(s):
             prior = s.get('prior_execution_authorization')
             if not (accepting_superseded(s) and isinstance(prior, dict)
                     and prior.get('task_id') == s.get('task_id')
-                    and receipt == authorization_hash(prior)):
+                    and receipt == prior):
                 errors.append('execution_receipt does not match current authorization')
     elif 'execution_begun' in s and not isinstance(s.get('execution_begun'), bool):
         errors.append('execution_begun must be boolean')
     return errors
 
 
+def goal_refs(goals):
+    """Only stable item identifiers, partitions and declared changes belong to the grant."""
+    refs = {}
+    for key in ('included', 'excluded'):
+        rows = goals.get(key)
+        refs[key] = {
+            row['id']: {'kind': row.get('kind'), 'revision': row.get('meaning_revision'),
+                        'conditions': sorted(row['conditions']) if isinstance(row.get('conditions'), dict) else []}
+            for row in (rows if isinstance(rows, list) else [])
+            if isinstance(row, dict) and nonempty_text(row.get('id'))
+        }
+    return refs
+
+
+def scope_refs(scope):
+    if not isinstance(scope, dict):
+        return {}
+    policy = scope.get('subagent_policy')
+    paths = scope.get('allowed_paths')
+    return {
+        'allowed_paths': sorted(p for p in paths if isinstance(p, str)) if isinstance(paths, list) else [],
+        'source': scope.get('source'),
+        'independent_review_required_source': scope.get('independent_review_required_source'),
+        'subagent_policy': {k: policy.get(k) for k in ('execution', 'review')} if isinstance(policy, dict) else {},
+    }
+
+
 def execution_authorization_payload(s):
-    """Return the stable part of an execution grant used for its receipt."""
     plan = s.get('plan') if isinstance(s.get('plan'), dict) else {}
     goals = s.get('goals') if isinstance(s.get('goals'), dict) else {}
-    scope = s.get('execution_scope') if isinstance(s.get('execution_scope'), dict) else {}
     steps = plan.get('steps') if isinstance(plan.get('steps'), list) else []
-    payload = {
+    gates = s.get('gates')
+    return {
         'task_id': s.get('task_id'),
-        'analysis_evidence': s.get('analysis_evidence'),
+        'goal_revision': s.get('goal_revision'),
         'discussion_closure_source': s.get('discussion_closure_source'),
         'plan': {
             'evidence': plan.get('evidence'),
             'presentation_id': plan.get('presentation_id'),
-            'steps': [
-                {'id': step.get('id'), 'action': step.get('action')}
-                for step in steps if isinstance(step, dict)
-            ],
+            'steps': [{'id': step.get('id'), 'revision': step.get('meaning_revision')}
+                      for step in steps if isinstance(step, dict)],
         },
         'goals': {
             'evidence': goals.get('evidence'),
             'presentation_id': goals.get('presentation_id'),
             'local_goal_id': goals.get('local_goal_id'),
-            'included': goals.get('included'),
-            'excluded': goals.get('excluded'),
+            **goal_refs(goals),
         },
-        'gates': s.get('gates'),
-        'goal_tracking': {
-            'mode': s.get('goal_tracking_mode'),
-            'source': s.get('goal_tracking_source'),
-            'confirmation_source': s.get('goal_tracking_confirmation_source'),
-            'host_id': s.get('goal_tracking_host_id'),
-            'host_receipt': s.get('goal_tracking_host_receipt'),
-            'fallback_reason': s.get('goal_tracking_fallback_reason'),
-            'fallback_evidence': s.get('goal_tracking_fallback_evidence'),
-        },
-        'execution_scope': scope,
+        'gates': {k: gates.get(k) for k in GATES} if isinstance(gates, dict) else {},
+        'goal_tracking': {k: s.get('goal_tracking_' + k) for k in
+                          ('mode', 'source', 'confirmation_source', 'host_id', 'host_receipt')},
+        'execution_scope': scope_refs(s.get('execution_scope')),
     }
-    if 'authorization_evidence' in s:
-        payload['authorization_evidence'] = s['authorization_evidence']
-    return payload
 
 
 def execution_receipt(s):
-    return authorization_hash(execution_authorization_payload(s))
-
-
-def authorization_hash(payload):
-    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
-    return hashlib.sha256(encoded.encode('utf-8')).hexdigest()
+    return execution_authorization_payload(s)
 
 
 def independent_action_allowed(s):
@@ -837,7 +965,7 @@ def independent_action_allowed(s):
         return (
             isinstance(allowed_actions, list) and
             isinstance(source, str) and bool(source.strip()) and
-            any(isinstance(item, str) and item.strip() == action.strip() for item in allowed_actions)
+            bool(allowed_actions) and s.get('independent_action_reviewed') is True
         )
     if (s.get('status') != 'blocked' or s.get('phase') != 'execution'
             or s.get('scope_limited') or s.get('local_only_read_only')):
@@ -851,7 +979,7 @@ def independent_action_allowed(s):
         isinstance(s.get('goals'), dict) and s['goals'].get('presented') is True and
         isinstance(s.get('execution_scope'), dict) and
         s.get('execution_begun') is True and
-        isinstance(s.get('execution_receipt'), str) and
+        isinstance(s.get('execution_receipt'), dict) and
         s['execution_receipt'] == execution_receipt(s)
     ):
         return False
@@ -866,7 +994,8 @@ def independent_action_allowed(s):
     action = s.get('independent_action')
     step = next((step for step in s['plan']['steps'] if step['status'] != 'done'), None)
     return (step is not None and step['status'] in ('pending', 'in_progress')
-            and isinstance(action, str) and step['action'].strip() == action.strip())
+            and nonempty_text(action) and s.get('independent_action_reviewed') is True
+            and s.get('independent_step_id') == step['id'])
 
 
 def goal_scope_requires_previous(s):
@@ -988,6 +1117,7 @@ def validate(s):
                         'included', 'excluded', 'evidence_map', 'evidence', 'presentation_id'))):
                 errors.extend(validate_goal_scope(
                     goals,
+                    product=s.get('current_product'),
                     require_completion_evidence=(
                         s.get('status') == 'complete' and
                         completion_basis != 'user_requested'
@@ -1006,8 +1136,7 @@ def validate(s):
                     baseline = s.get('goal_scope_baseline')
                     if not isinstance(baseline, dict):
                         errors.append('goal_scope_baseline required for a presented or hidden goal')
-                    elif (baseline.get('included'), baseline.get('excluded')) != (
-                            goals.get('included'), goals.get('excluded')):
+                    elif goal_refs(baseline) != goal_refs(goals):
                         errors.append('goal_scope_baseline must match current included/excluded')
             errors.extend(validate_completion_accounting(s, goals))
     superseded_goals = s.get('superseded_goals', [])
@@ -1079,20 +1208,26 @@ def validate(s):
         errors.append('report dependency requires a current incomplete discussion report and a decision ID')
     if s.get('discussion_report_delivery_source') and not s.get('discussion_report_result'):
         errors.append('discussion report delivery requires its actual result')
-    if 'discussion_report_delivery_sha256' in s and not has_discussion_report_delivery(s):
+    if 'discussion_report_delivery_ref' in s and not has_discussion_report_delivery(s):
         errors.append('discussion report delivery must match the current request and result')
     delivery_history = s.get('discussion_report_delivery_history', {})
     if not isinstance(delivery_history, dict) or any(
-            not nonempty_text(source) or not nonempty_text(report_hash)
-            for source, report_hash in delivery_history.items()):
-        errors.append('discussion report delivery history must map actual message sources to report hashes')
+            not nonempty_text(source) or not nonempty_text(request)
+            for source, request in delivery_history.items()):
+        errors.append('discussion report delivery history must map actual message sources to request IDs')
     elif s.get('discussion_report_delivery_source'):
         delivery_source = s['discussion_report_delivery_source']
-        if any(not has_new_source(delivery_source, source, normalize_spacing=True)
-               and report_hash != discussion_report_hash(s) for source, report_hash in delivery_history.items()):
+        if delivery_source in delivery_history and delivery_history[delivery_source] != discussion_report_ref(s):
             errors.append('a delivery source already belongs to a different discussion report')
     if s.get('discussion_report_result') and not s.get('discussion_report_source'):
         errors.append('discussion report result requires the current user request')
+    if 'goal_revision' in s and not nonempty_text(s['goal_revision']):
+        errors.append('goal_revision requires a source ID')
+    for group in ('decisions', 'confirmed_requirements'):
+        rows = s.get(group)
+        if isinstance(rows, list) and any(isinstance(row, dict) and 'meaning_revision' in row
+                                           and not nonempty_text(row['meaning_revision']) for row in rows):
+            errors.append(group + ' meaning_revision requires a source ID')
     if (s.get('discussion_report_result') and not s.get('discussion_report_delivery_source')
             and s.get('status') == 'wait_user'):
         errors.append('deliver the requested discussion report before waiting on a later decision')
@@ -1148,8 +1283,8 @@ def validate(s):
             if (not isinstance(allowed_actions, list) or not allowed_actions or
                     any(not isinstance(item, str) or not item.strip() for item in allowed_actions)):
                 errors.append('read_only_scope.allowed_actions requires nonempty actions')
-            elif not isinstance(action, str) or action.strip() not in allowed_actions:
-                errors.append('independent_action must be listed in read_only_scope.allowed_actions')
+            elif s.get('independent_action_reviewed') is not True:
+                errors.append('review independent_action against read_only_scope.allowed_actions')
             if not isinstance(read_only_scope.get('source'), str) or not read_only_scope['source'].strip():
                 errors.append('read_only_scope.source required')
     gates = s.get('gates')
@@ -1256,7 +1391,7 @@ def validate(s):
         if s.get('status') == 'complete':
             if s.get('execution_begun') is not True:
                 errors.append('execution_begun must be true before completion')
-            if not isinstance(s.get('execution_receipt'), str) or not s['execution_receipt'].strip():
+            if not isinstance(s.get('execution_receipt'), dict):
                 errors.append('completion requires execution_receipt')
     if phase == 'execution' and s.get('status') == 'continue' and not checking_operation and not (s.get('local_only') is True and s.get('local_done') is True):
         if s.get('coverage_checked') is not True:
@@ -1264,6 +1399,7 @@ def validate(s):
         if any(isinstance(item, dict) and item.get('status') == 'pending' and item.get('blocks_plan', True) is not False for item in items):
             errors.append('pending decisions prevent execution')
     if s.get('status') == 'complete':
+        errors.extend(completion_review_errors(s))
         if any(isinstance(op, dict) and op.get('blocks_completion', True) is not False and
                op.get('status') in ('unknown', 'running', 'failed')
                for op in operations):
@@ -1283,7 +1419,10 @@ def validate(s):
             errors.append('coverage check required before completion')
         if any(i.get('status') == 'pending' and i.get('blocks_completion', True) is not False for i in items if isinstance(i, dict)):
             errors.append('pending decisions prevent completion')
-        if not isinstance(s.get('completion_evidence'), str) or not s['completion_evidence'].strip():
+        delivery = s.get('completion_evidence')
+        if (not isinstance(delivery, dict) or not nonempty_text(delivery.get('source'))
+                or delivery.get('kind') not in ('message', 'channel', 'accessible_file')
+                or not nonempty_text(delivery.get('product')) or delivery['product'] != s.get('current_product')):
             errors.append('completion evidence required')
         if (s.get('phase') in ('execution', 'verification', 'review') and
                 (plan_required is not False or s.get('execution_occurred') is not False) and
@@ -1316,6 +1455,11 @@ def validate_operation_transition(previous, current, confirmed_scope_change):
     errors = []
     current_operations = operations_by_id(current)
     for ident, old in operations_by_id(previous).items():
+        if old.get('status') == 'succeeded' and 'review_result' in old:
+            observed = current_operations.get(ident)
+            if not observed or any(observed.get(k) != old.get(k) for k in (
+                    'reference', 'status', 'evidence', 'product', 'reviewer', 'review_result')):
+                errors.append('retain the recorded review result: ' + ident)
         pending = old.get('status') in ('running', 'unknown')
         blocking = old.get('blocks_next') or old.get('blocks_completion', True)
         if not (pending and old.get('side_effect') or
@@ -1352,6 +1496,35 @@ def validate_operation_transition(previous, current, confirmed_scope_change):
     return errors
 
 
+def resume_ref(point):
+    return tuple(point.get(k) for k in ('id', 'phase', 'status', 'action_revision', 'wait_evidence')) if isinstance(point, dict) else None
+
+
+def branch_refs(history):
+    return [(row.get('id'), row.get('origin'), row.get('relation'), row.get('target'),
+             row.get('branch_revision_source'), row.get('result_delivery_source'), row.get('revoked_return_sources'))
+            for row in history if isinstance(row, dict)]
+
+
+def held_task(state):
+    """Protect the return point and permissions without freezing display text."""
+    view = dict(state)
+    for key in ('next_action', 'goal', 'wait_reason'):
+        view.pop(key, None)
+    grant = execution_authorization_payload(state)
+    for key in ('execution_scope', 'plan', 'goals'):
+        if key in state:
+            view[key] = grant[key]
+    if isinstance(state.get('plan'), dict):
+        view['progress'] = structural_rows(state['plan'].get('steps'), ('status', 'evidence'))
+    if isinstance(state.get('goal_scope_baseline'), dict):
+        view['goal_scope_baseline'] = goal_refs(state['goal_scope_baseline'])
+    for key in ('decisions', 'confirmed_requirements'):
+        if key in state:
+            view[key] = structural_rows(state[key], ('status', 'source', 'meaning_revision', 'blocks_plan'))
+    return view
+
+
 def separate_waiting_update(previous, current, frame, record):
     """Bind a separate main-task fact update to a later user turn while return remains refused."""
     if not isinstance(record, dict):
@@ -1361,7 +1534,7 @@ def separate_waiting_update(previous, current, frame, record):
         return False
     for key in ('source', 'return_answer_source', 'return_question_source', 'result_delivery_source'):
         prior = frame.get(key)
-        if prior and (prior.startswith((turn + '：', turn + ':')) or answer == prior
+        if prior and (cites_source_id(prior, turn)
                       or not return_source_is_eligible(turn, prior)):
             return False
     removed = current.get('removed_decisions', {})
@@ -1376,7 +1549,8 @@ def separate_waiting_update(previous, current, frame, record):
         old = {row['id']: row for row in previous.get(group, [])}
         new = {row['id']: row for row in current.get(group, [])}
         for ident in old.keys() | new.keys():
-            if old.get(ident) == new.get(ident):
+            if (ident in old and ident in new and all(old[ident].get(k) == new[ident].get(k)
+                    for k in ('status', 'source', 'constraint_source', 'detail_source', 'meaning_revision'))):
                 continue
             before = old.get(ident, {})
             if ident not in new:
@@ -1384,7 +1558,7 @@ def separate_waiting_update(previous, current, frame, record):
             else:
                 sources = [new[ident].get(key) for key in ('source', 'constraint_source', 'detail_source')
                            if new[ident].get(key) != before.get(key)]
-            changes.append(any(isinstance(source, str) and turn in source and answer in source for source in sources))
+            changes.append(any(cites_source_id(source, turn) for source in sources))
     if not changes or not all(changes):
         return False
     # For a disk-backed main update, match the same turn and answer that normal final uses.
@@ -1412,8 +1586,8 @@ def validate_branch_handoff(previous, current, old_frames, new_frames, main_reco
                 if isinstance(source, str) and source in consent and old_gates.get(key) != source:
                     return ['interruption return consent cannot itself authorize the main task']
         return []
-    changes = (previous.keys() ^ current.keys()) | {key for key in previous.keys() & current.keys()
-                                                    if previous[key] != current[key]}
+    before_main, after_main = held_task(previous), held_task(current)
+    changes = {key for key in before_main.keys() | after_main.keys() if before_main.get(key) != after_main.get(key)}
     changes -= {'interruptions', 'branch_history'}
     if interruption_holds_main(previous) or interruption_holds_main(current):
         changes -= {'scope_limited', 'scope_limited_source', 'local_only', 'local_only_source', 'local_done',
@@ -1421,7 +1595,7 @@ def validate_branch_handoff(previous, current, old_frames, new_frames, main_reco
         if 'paused' in (previous.get('status'), current.get('status')):
             changes -= {'status', 'wait_reason', 'wait_evidence', 'resume_source', 'discussion_pause_scope'}
     for before, after in zip(old_frames, new_frames[:-1]):
-        if make_resume_point(before) != make_resume_point(after):
+        if resume_ref(before) != resume_ref(after):
             return ['delivering an interruption result must preserve its parent interruption']
     if not changes:
         return []
@@ -1442,12 +1616,16 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
     errors = []
     if previous.get('task_id') != current.get('task_id'):
         errors.append('task id changed')
-    if 'task_intake' in previous and current.get('task_intake') != previous['task_intake']:
+    if (isinstance(previous.get('task_intake'), dict) and
+            (not isinstance(current.get('task_intake'), dict) or
+             current['task_intake'].get('confirmation_source') != previous['task_intake'].get('confirmation_source'))):
         errors.append('retain the original task intake confirmation')
     old_groups, new_groups = previous.get('decision_groups', []), current.get('decision_groups', [])
     if (isinstance(old_groups, list) and old_groups and isinstance(previous.get('decisions'), list)
             and not validate_decision_groups(old_groups, previous['decisions'])):
-        if not isinstance(new_groups, list) or new_groups[:len(old_groups)] != old_groups:
+        if (not isinstance(new_groups, list) or len(new_groups) < len(old_groups)
+                or any(not isinstance(new, dict) or old['id'] != new.get('id') or old['items'] != new.get('items')
+                       for old, new in zip(old_groups, new_groups))):
             errors.append('retain the original ordered decision groups and their source items')
         before = {row['id']: row for row in previous['decisions']
                   if isinstance(row, dict) and isinstance(row.get('id'), str)}
@@ -1457,11 +1635,19 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
         for group in old_groups:
             for ident in group.get('items', []):
                 old, new = before.get(ident, {}), after.get(ident, {})
-                if any(new.get(key) != old.get(key) for key in ('subject', 'group_quote')):
+                if not new or not nonempty_text(new.get('group_quote')):
                     errors.append('retain the original decision group item: ' + ident)
                 if (old.get('status') == 'pending' and new.get('status') in ('decided', 'delegated', 'excluded')
                         and not has_new_source(new.get('source'), old.get('source'))):
                     errors.append('resolving an ordered pending item requires new evidence: ' + ident)
+    old_scope = previous.get('execution_scope')
+    new_scope = current.get('execution_scope')
+    old_required = previous.get('independent_review_required_source') or (
+        old_scope.get('independent_review_required_source') if isinstance(old_scope, dict) else None)
+    new_required = current.get('independent_review_required_source') or (
+        new_scope.get('independent_review_required_source') if isinstance(new_scope, dict) else None)
+    if old_required and not new_required:
+        errors.append('retain the applicable mandatory review requirement')
     previous_goals = previous.get('goals')
     if isinstance(previous_goals, dict) and (
             previous_goals.get('presented') is True or
@@ -1470,8 +1656,7 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
         previous_baseline = previous.get('goal_scope_baseline')
         if not isinstance(previous_baseline, dict):
             errors.append('goal_scope_baseline required for previous goal state')
-        elif (previous_baseline.get('included'), previous_baseline.get('excluded')) != (
-                previous_goals.get('included'), previous_goals.get('excluded')):
+        elif goal_refs(previous_baseline) != goal_refs(previous_goals):
             errors.append('previous goal_scope_baseline must match previous included/excluded')
     old_frames, new_frames = previous.get('interruptions', []), current.get('interruptions', [])
     if not isinstance(old_frames, list) or not isinstance(new_frames, list):
@@ -1502,13 +1687,13 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
                                    'local_done', 'discussion_question_waiver_source', 'discussion_pause_scope',
                                    'gates', 'execution_scope',
                                    'plan', 'goals', 'decisions', 'confirmed_requirements')
-                    if (make_resume_point(previous) != make_resume_point(current) or
-                            make_resume_point(prior_parent) != make_resume_point(parent) or
-                            any(previous.get(key) != current.get(key) for key in held_fields)):
+                    if (resume_ref(previous) != resume_ref(current) or
+                            resume_ref(prior_parent) != resume_ref(parent) or
+                            any(held_task(previous).get(key) != held_task(current).get(key) for key in held_fields)):
                         errors.append('archiving a held interruption must preserve the main task and its scope')
-                elif not return_consent_source(closed) or make_resume_point(parent) != closed['resume_point']:
+                elif not return_consent_source(closed) or resume_ref(parent) != resume_ref(closed['resume_point']):
                     errors.append('return requires explicit agreement and the original pending point')
-        if current.get('branch_history', []) != history:
+        if branch_refs(current.get('branch_history', [])) != branch_refs(history):
             errors.append('preserve branch history and archive the reconciled branch')
         if any('return_answer' in frame and not (
                 frame['return_answer'] == 'no' and 'return_question_source' not in frame)
@@ -1524,7 +1709,7 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
                 if not branch or old['branch']['origin'] != branch.get('origin'):
                     errors.append('recorded branch must retain its origin')
                 branch_changed = any(old['branch'].get(key) != branch.get(key)
-                                     for key in ('relation', 'target', 'impact'))
+                                     for key in ('relation', 'target', 'meaning_revision'))
                 if branch_changed and not has_new_source(
                         new.get('branch_revision_source'), old.get('branch_revision_source')):
                     errors.append('branch changes require fresh revision evidence')
@@ -1561,9 +1746,9 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
                         not return_source_is_eligible(new.get('return_answer_source'), old.get('return_answer_source')) or
                         not return_source_is_eligible(new.get('return_answer_source'), old_consent)):
                     errors.append('return answer requires the preceding question and a fresh reply')
-            if old['request'] != new['request'] and old['source'] == new['source']:
+            if old.get('meaning_revision') != new.get('meaning_revision') and old['source'] == new['source']:
                 errors.append('changed interruption request requires new source')
-            if old.get('resume_point') is not None and old.get('resume_point') != new.get('resume_point'):
+            if old.get('resume_point') is not None and resume_ref(old.get('resume_point')) != resume_ref(new.get('resume_point')):
                 errors.append('saved interruption resume_point cannot change')
             if old.get('result_delivery_source') and old['result_delivery_source'] != new.get('result_delivery_source'):
                 errors.append('preserve the actual interruption result delivery source')
@@ -1607,24 +1792,20 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
         errors.append('changing the assigned discussion reviewer requires a current source')
     delivery_source = current.get('discussion_report_delivery_source')
     if (nonempty_text(delivery_source) and
-            not has_new_source(delivery_source, previous.get('discussion_report_delivery_source'),
-                               normalize_spacing=True) and
-            discussion_report_hash(previous) != discussion_report_hash(current)):
+            delivery_source == previous.get('discussion_report_delivery_source') and
+            discussion_report_ref(previous) != discussion_report_ref(current)):
         errors.append('a changed discussion report requires its own delivery source')
     required_delivery_history = discussion_report_delivery_history(previous, current)
     if required_delivery_history:
         current_history = current.get('discussion_report_delivery_history', {})
         if not isinstance(current_history, dict) or any(
-                current_history.get(source) != report_hash for source, report_hash in required_delivery_history.items()):
+                current_history.get(source) != request for source, request in required_delivery_history.items()):
             errors.append('keep historical discussion report delivery sources when continuing')
     reopening_discussion = (current.get('phase') == 'discussion' and
                             new_plan_shown and
                             isinstance(current_goals, dict) and current_goals.get('presented') is True)
-    discussion_changed = (discussion_decisions(previous) != discussion_decisions(current) or
-                          previous.get('goal') != current.get('goal') or
-                          previous.get('confirmed_requirements', []) != current.get('confirmed_requirements', []) or
-                          (has_discussion_coverage(previous) and
-                           discussion_scope_hash(previous) != discussion_scope_hash(current)))
+    discussion_changed = discussion_scope(previous) != discussion_scope(current)
+    discussion_changed |= bool(verified_corrections)
     old_closure_question = previous.get('discussion_closure_question_source')
     if (previous.get('phase') == 'discussion' and not discussion_transition_confirmed(previous)
             and not confirmed and old_closure_question
@@ -1663,15 +1844,7 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
     if (previous.get('phase') == current.get('phase') == 'discussion'
             and previous.get('status') == current.get('status') == 'wait_user'
             and previous.get('wait_evidence') == current.get('wait_evidence')):
-        wait_ref = previous.get('wait_evidence') or ''
         old_wait_id = previous.get('wait_decision_id')
-        if not old_wait_id and isinstance(wait_ref, str):
-            matches = [row['id'] for row in previous.get('decisions', []) if isinstance(row, dict)
-                       and row.get('status') == 'pending' and isinstance(row.get('id'), str)
-                       and isinstance(row.get('question'), str) and row['question'].strip()
-                       and row['question'] in wait_ref]
-            if len(matches) == 1:
-                old_wait_id = matches[0]
         if old_wait_id and any(isinstance(row, dict) and row.get('id') == old_wait_id
                                and row.get('status') != 'pending'
                                for row in current.get('decisions', [])):
@@ -1702,7 +1875,9 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
     if (old_waiver and new_waiver == old_waiver and current.get('status') != 'paused'
             and (previous.get('status') == 'paused' or left_local_only)):
         errors.append('discussion question waiver cannot persist across resume')
-    changed = False
+    changed = previous.get('goal_revision') != current.get('goal_revision') or bool(verified_corrections)
+    if previous.get('goal_revision') is not None and not nonempty_text(current.get('goal_revision')):
+        errors.append('retain goal_revision or record the new goal revision source')
     removals = current.get('removed_decisions', {})
     previous_removals = previous.get('removed_decisions', {})
     if not isinstance(removals, dict) or not isinstance(previous_removals, dict):
@@ -1720,6 +1895,9 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
                 continue
             ident = old['id']
             item = by_id.get(ident)
+            revised = item is not None and old.get('meaning_revision') != item.get('meaning_revision')
+            if revised and not nonempty_text(item.get('meaning_revision')):
+                errors.append('retain meaning_revision or record the new revision source: ' + ident)
             if group == 'decisions' and old.get('status') == 'pending':
                 if (previous.get('phase') == current.get('phase') == 'discussion'
                         and old.get('blocks_plan') is not False):
@@ -1742,36 +1920,35 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
                                   else 'removed confirmed requirement requires withdrawal source: ' + ident)
                 continue
             if group == 'confirmed_requirements':
-                # The result, constrained method and acceptance evidence have different owners.
-                for field, sources in (('value', ('source',)), ('implementation', ('constraint_source',)),
-                                       ('verification', ('detail_source', 'constraint_source', 'source'))):
-                    if old.get(field) == item.get(field):
-                        continue
+                if revised:
                     changed = True
-                    if field == 'verification' and verified_verifications is not None:
+                    sources = ('source', 'constraint_source', 'detail_source')
+                    if verified_verifications is not None:
                         fresh = ident in verified_verifications
-                    elif field == 'verification':
-                        # Old generated snapshots can reach the manual entry point.
-                        # A projection of the proposal is never a new citation.
-                        excluded = {old[key].strip() for key in sources if isinstance(old.get(key), str)}
-                        excluded.add(f"模型方案（未执行）：{item.get('implementation')}；验法：{item.get(field)}")
-                        fresh = any(has_new_source(item.get(key), item.get(field) if key == 'detail_source' else None)
-                                    and item[key].strip() not in excluded for key in sources)
                     else:
-                        fresh = any(has_new_source(item.get(k), old.get(k)) for k in sources)
+                        prior_sources = [old.get(key) for key in sources]
+                        fresh = any(newly_cited(source, item.get('meaning_revision'), prior_sources)
+                                    for source in (item.get(key) for key in sources))
                     if not fresh:
-                        errors.append(f'changed confirmed requirement {ident}.{field} requires fresh supporting evidence')
+                        errors.append(f'changed confirmed requirement {ident} requires fresh supporting evidence')
                 continue
-            if any(old.get(key) != item.get(key) for key in ('subject', 'value', 'status')):
+            if revised or old.get('status') != item.get('status'):
                 changed = True
-                if item.get('status') != 'pending' and not has_new_source(item.get('source'), old.get('source')):
+                source = item.get('source')
+                source_changed = has_new_source(source, old.get('source'))
+                if revised and verified_verifications is None:
+                    source_changed = newly_cited(source, item.get('meaning_revision'),
+                                                 (old.get('source'), old.get('detail_source')))
+                if item.get('status') != 'pending' and not source_changed:
                     review = current.get('impact_review')
                     within_delegation = (old.get('status') == item.get('status') == 'delegated' and
-                                         old.get('subject') == item.get('subject') and
                                          bool(item.get('source')) and
+                                         newly_cited(item.get('detail_source'), item.get('meaning_revision'),
+                                                     (old.get('source'), old.get('detail_source'))) and
                                          isinstance(review, dict) and isinstance(review.get('reason'), str) and
                                          bool(review['reason'].strip()))
-                    if not within_delegation and ident not in verified_corrections:
+                    if (not within_delegation and ident not in verified_corrections
+                            and ident not in (verified_verifications or ())):
                         errors.append('changed decision requires new source')
     old_plan, new_plan = previous.get('plan'), current.get('plan')
     if isinstance(old_plan, dict) and isinstance(new_plan, dict) and old_plan.get('presented') is True and new_plan.get('presented') is True and old_plan.get('evidence') != new_plan.get('evidence'):
@@ -1795,60 +1972,50 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
             errors.append('stopping begun execution requires execution_reset_source')
     if (old_execution_begun and new_execution_begun and
             current.get('execution_receipt') != previous.get('execution_receipt') and
-            current.get('execution_receipt') == authorization_hash(current_authorization) and
+            current.get('execution_receipt') == current_authorization and
             previous_authorization != current_authorization):
         errors.append('changed execution authorization requires stopping and a new begin')
-    old_scope = previous.get('execution_scope')
-    new_scope = current.get('execution_scope')
+    old_scope = previous_authorization['execution_scope']
+    new_scope = current_authorization['execution_scope']
     if old_scope != new_scope:
         if old_execution_begun and not new_execution_begun and not current.get('execution_reset_source'):
             errors.append('changed execution_scope requires execution_reset_source')
         if old_execution_begun and new_execution_begun:
             errors.append('changed execution_scope requires stopping and a new begin')
         if isinstance(old_scope, dict) and isinstance(new_scope, dict):
-            old_boundary = {key: value for key, value in old_scope.items() if key != 'subagent_policy'}
-            new_boundary = {key: value for key, value in new_scope.items() if key != 'subagent_policy'}
+            old_boundary = {key: value for key, value in old_scope.items() if key not in ('subagent_policy', 'source')}
+            new_boundary = {key: value for key, value in new_scope.items() if key not in ('subagent_policy', 'source')}
             old_policy, new_policy = old_scope.get('subagent_policy'), new_scope.get('subagent_policy')
-            if old_boundary != new_boundary and old_scope.get('source') == new_scope.get('source'):
+            if (old_boundary != new_boundary and
+                    not fresh_message(new_scope.get('source'), old_scope.get('source'))):
                 errors.append('changed execution_scope requires a new source')
             if isinstance(old_policy, dict) and isinstance(new_policy, dict):
                 if any(old_policy.get(key) != new_policy.get(key) for key in ('execution', 'restriction')):
-                    if not has_new_source(new_scope.get('source'), old_scope.get('source')):
+                    if not fresh_message(new_scope.get('source'), old_scope.get('source')):
                         errors.append('changed execution delegation requires a new execution scope source')
                 if old_policy.get('review') != new_policy.get('review'):
                     old_gates, new_gates = previous.get('gates'), current.get('gates')
                     old_review_source = old_gates.get('subagents') if isinstance(old_gates, dict) else None
                     new_review_source = new_gates.get('subagents') if isinstance(new_gates, dict) else None
-                    if not has_new_source(new_review_source, old_review_source):
+                    if not fresh_message(new_review_source, old_review_source):
                         errors.append('changed independent review requires a new review source')
         if old_execution_begun and current.get('execution_receipt') == previous.get('execution_receipt'):
             errors.append('changed execution_scope requires a new execution_receipt')
-    old_tracking = (
-        previous.get('goals', {}).get('local_goal_id') if isinstance(previous.get('goals'), dict) else None,
-        previous.get('goal_tracking_mode'),
-        previous.get('goal_tracking_source'),
-        previous.get('goal_tracking_confirmation_source'),
-        previous.get('goal_tracking_host_id'),
-        previous.get('goal_tracking_host_receipt'),
-        previous.get('goal_tracking_fallback_reason'),
-        previous.get('goal_tracking_fallback_evidence'),
-    )
-    new_tracking = (
-        current.get('goals', {}).get('local_goal_id') if isinstance(current.get('goals'), dict) else None,
-        current.get('goal_tracking_mode'),
-        current.get('goal_tracking_source'),
-        current.get('goal_tracking_confirmation_source'),
-        current.get('goal_tracking_host_id'),
-        current.get('goal_tracking_host_receipt'),
-        current.get('goal_tracking_fallback_reason'),
-        current.get('goal_tracking_fallback_evidence'),
-    )
+    old_tracking = (previous_authorization['goals']['local_goal_id'], previous_authorization['goal_tracking'])
+    new_tracking = (current_authorization['goals']['local_goal_id'], current_authorization['goal_tracking'])
+    transfer = current.get('tracking_transfer')
+    if (isinstance(transfer, dict) and old_execution_begun and
+            previous.get('goal_tracking_mode') != current.get('goal_tracking_mode')):
+        prior = previous.get('tracking_transfer')
+        if (transfer.get('from_mode') != previous.get('goal_tracking_mode')
+                or (isinstance(prior, dict) and prior.get('notice') == transfer.get('notice'))):
+            errors.append('tracking_transfer requires a fresh notice from the previous mode')
     if old_tracking != new_tracking:
         if old_execution_begun and not new_execution_begun and not current.get('execution_reset_source'):
             errors.append('changed goal tracking requires execution_reset_source')
         if old_execution_begun and new_execution_begun:
             errors.append('changed goal tracking requires stopping and a new begin')
-        if (previous.get('goal_tracking_confirmation_source') ==
+        if ('tracking_transfer' not in current and previous.get('goal_tracking_confirmation_source') ==
                 current.get('goal_tracking_confirmation_source')):
             errors.append('changed goal tracking requires a new confirmation source')
         if old_execution_begun and current.get('execution_receipt') == previous.get('execution_receipt'):
@@ -1868,13 +2035,13 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
     for ident in set(old_steps_by_id) & set(new_steps_by_id):
         old_step, new_step = old_steps_by_id[ident], new_steps_by_id[ident]
         if (old_step.get('status') == 'done' and
-                old_step.get('action') == new_step.get('action') and
+                old_step.get('meaning_revision') == new_step.get('meaning_revision') and
                 new_step.get('status') != 'done'):
             errors.append('completed plan step cannot change status')
     same_plan_identity = (
         isinstance(old_plan, dict) and isinstance(new_plan, dict) and
         old_plan.get('evidence') == new_plan.get('evidence') and
-        previous.get('phase') == current.get('phase') and
+        previous.get('phase') in ('execution', 'verification', 'review') and
         current.get('phase') in ('execution', 'verification', 'review')
     )
     if same_plan_identity and (old_steps_by_id or new_steps_by_id):
@@ -1884,7 +2051,7 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
             errors.append('plan step order cannot change')
         for ident in set(old_steps_by_id) & set(new_steps_by_id):
             old_step, new_step = old_steps_by_id[ident], new_steps_by_id[ident]
-            if old_step.get('action') != new_step.get('action'):
+            if old_step.get('meaning_revision') != new_step.get('meaning_revision'):
                 errors.append('plan step action cannot change without a new plan')
             old_status, new_status = old_step.get('status'), new_step.get('status')
             if old_status == new_status:
@@ -1894,7 +2061,7 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
             elif new_status == 'in_progress' and old_status not in ('pending', 'blocked'):
                 errors.append('plan step can start only from pending or blocked')
         if (set(old_steps_by_id) != set(new_steps_by_id) or
-                any(old_steps_by_id.get(ident, {}).get('action') != new_steps_by_id.get(ident, {}).get('action')
+                any(old_steps_by_id.get(ident, {}).get('meaning_revision') != new_steps_by_id.get(ident, {}).get('meaning_revision')
                     for ident in set(old_steps_by_id) & set(new_steps_by_id))):
             if (not isinstance(current.get('plan_revision_source'), str) or
                     not current['plan_revision_source'].strip()):
@@ -1902,7 +2069,7 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
     if (not same_plan_identity and isinstance(old_plan, dict) and old_plan.get('presented') is True and
             (old_steps_by_id or new_steps_by_id) and
             (old_step_order != new_step_order or
-             any(old_steps_by_id.get(ident, {}).get('action') != new_steps_by_id.get(ident, {}).get('action')
+             any(old_steps_by_id.get(ident, {}).get('meaning_revision') != new_steps_by_id.get(ident, {}).get('meaning_revision')
                  for ident in set(old_steps_by_id) | set(new_steps_by_id)))):
         if (not isinstance(current.get('plan_revision_source'), str) or
                 not current['plan_revision_source'].strip()):
@@ -1922,15 +2089,15 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
     old_baseline_scope = None
     new_baseline_scope = None
     if isinstance(old_goals, dict):
-        old_scope = (old_goals.get('included'), old_goals.get('excluded'))
+        old_scope = goal_refs(old_goals)
     if isinstance(new_goals, dict):
-        new_scope = (new_goals.get('included'), new_goals.get('excluded'))
+        new_scope = goal_refs(new_goals)
     old_baseline = previous.get('goal_scope_baseline')
     new_baseline = current.get('goal_scope_baseline')
     if isinstance(old_baseline, dict):
-        old_baseline_scope = (old_baseline.get('included'), old_baseline.get('excluded'))
+        old_baseline_scope = goal_refs(old_baseline)
     if isinstance(new_baseline, dict):
-        new_baseline_scope = (new_baseline.get('included'), new_baseline.get('excluded'))
+        new_baseline_scope = goal_refs(new_baseline)
     baseline_changed = (
         isinstance(old_baseline, dict) and
         old_baseline_scope != new_baseline_scope
@@ -1952,12 +2119,19 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
         (not isinstance(new_local_goal_id, str) or not new_local_goal_id.strip() or
          old_local_goal_id != new_local_goal_id)
     )
+    if not goal_scope_changed and isinstance(old_goals, dict) and isinstance(new_goals, dict):
+        before = old_goals.get('evidence_conditions')
+        after = new_goals.get('evidence_conditions')
+        if isinstance(before, dict) and any(not isinstance(after, dict) or not isinstance(after.get(k), dict)
+                                            or not isinstance(v, dict) or after[k].keys() != v.keys()
+                                            for k, v in before.items()):
+            errors.append('retain recovered evidence conditions for unchanged goals')
     if goal_scope_changed or goal_evidence_changed or goal_identity_changed:
         changed = True
         old_gates, new_gates = previous.get('gates'), current.get('gates')
         if (isinstance(old_gates, dict) and isinstance(new_gates, dict) and
                 (not new_gates.get('goals') or
-                 old_gates.get('goals') == new_gates.get('goals'))):
+                 not fresh_message(new_gates.get('goals'), old_gates.get('goals')))):
             errors.append('changed goals require current goal confirmation source')
         if not current.get('superseded_goals') and current.get('host_goal_sync') not in ('stale', 'unavailable'):
             errors.append('changed goals require superseded_goals or stale host goal record')
@@ -1981,49 +2155,47 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
                     errors.append('changed goals require reviewing old ' + name + ' authorization')
     confirmed_scope_change = (goal_scope_changed and isinstance(old_gates, dict) and
                               isinstance(new_gates, dict) and
-                              has_new_source(new_gates.get('goals'), old_gates.get('goals')))
+                              fresh_message(new_gates.get('goals'), old_gates.get('goals')))
     errors.extend(validate_operation_transition(previous, current, confirmed_scope_change))
     return errors
 
 
-def discussion_decisions(s):
-    decisions = s.get('decisions')
-    if not isinstance(decisions, list):
-        return {}
-    fields = ('subject', 'status', 'value', 'source', 'implementation', 'verification', 'depends_on', 'business_context')
+def structural_rows(rows, fields):
     return {
-        item['id']: tuple(item.get(field) for field in fields)
-        for item in decisions
-        if isinstance(item, dict) and isinstance(item.get('id'), str)
-        and item.get('blocks_plan') is not False
+        row['id']: {field: row.get(field) for field in fields}
+        for row in (rows if isinstance(rows, list) else [])
+        if isinstance(row, dict) and nonempty_text(row.get('id'))
     }
 
 
 def discussion_ready(s):
     return (s.get('coverage_checked') is True and isinstance(s.get('decisions'), list) and
-            not any(decision[1] == 'pending' for decision in discussion_decisions(s).values()))
+            not any(isinstance(row, dict) and row.get('status') == 'pending'
+                    and row.get('blocks_plan') is not False for row in s['decisions']))
 
 
-def discussion_scope_hash(state):
-    fields = ('task_id', 'goal', 'task_intake', 'confirmed_requirements', 'decision_groups',
-              'analysis_evidence', 'discussion_scope_source')
+def discussion_scope(state):
+    fields = ('task_id', 'goal_revision', 'discussion_scope_source')
     scope = {key: state.get(key) for key in fields}
-    scope['decisions'] = []
-    for row in (state.get('decisions') or []):
-        if not isinstance(row, dict):
-            continue
-        decision = {key: row.get(key) for key in ('id', 'subject', 'status', 'source', 'value', 'implementation',
-                                                  'verification', 'depends_on', 'business_context', 'detail_source',
-                                                  'nonblocking_reason', 'deferral_basis')}
-        decision['blocks_plan'] = row.get('blocks_plan', True)
-        scope['decisions'].append(decision)
-    return authorization_hash(scope)
+    groups = state.get('decision_groups')
+    scope['decision_groups'] = [
+        {key: group.get(key) for key in ('id', 'items', 'source')}
+        for group in (groups if isinstance(groups, list) else []) if isinstance(group, dict)
+    ]
+    scope['confirmed_requirements'] = structural_rows(
+        state.get('confirmed_requirements'), ('meaning_revision',))
+    scope['decisions'] = structural_rows(
+        state.get('decisions'), ('status', 'meaning_revision', 'depends_on', 'blocks_plan', 'deferral_basis'))
+    for row in scope['decisions'].values():
+        row['blocks_plan'] = row['blocks_plan'] is not False
+        row['depends_on'] = row['depends_on'] or []
+    return scope
 
 
 def has_discussion_coverage(state):
     review = state.get('discussion_coverage')
     return (state.get('coverage_checked') is True and isinstance(review, dict)
-            and review.get('scope_sha256') == discussion_scope_hash(state)
+            and review.get('scope_ref') == discussion_scope(state)
             and nonempty_text(review.get('source'))
             and nonempty_text(review.get('findings')))
 
@@ -2032,9 +2204,44 @@ def nonempty_text(value):
     return isinstance(value, str) and bool(value.strip())
 
 
-def discussion_report_hash(state):
-    return authorization_hash([state.get(key) for key in
-                               ('task_id', 'discussion_report_source', 'discussion_report_result')])
+def message_locator(reference, *, explicit_id=False):
+    """A qualified ID uses a full-width colon before the quote."""
+    if not nonempty_text(reference):
+        return ''
+    head, quoted, _ = reference.strip().partition('：')
+    for delimiter in '([（【':
+        head = head.partition(delimiter)[0]
+    if not (quoted or explicit_id):
+        head = head.partition(':')[0]
+    return head.strip()
+
+
+def cites_source_id(reference, ident):
+    locator = message_locator(ident, explicit_id=True)
+    if not locator or not nonempty_text(reference):
+        return False
+    reference = reference.strip()
+    if not reference.startswith(locator):
+        return False
+    tail = reference[len(locator):].lstrip()
+    return not tail or tail[0] in ':：([（【'
+
+
+def fresh_message(reference, previous):
+    current = message_locator(reference)
+    old = message_locator(previous)
+    return (has_new_source(current, old, normalize_spacing=True)
+            and not cites_source_id(current, old) and not cites_source_id(old, current))
+
+
+def newly_cited(reference, ident, previous):
+    return cites_source_id(reference, ident) and not any(
+        cites_source_id(old, ident) or cites_source_id(ident, message_locator(old))
+        for old in previous)
+
+
+def discussion_report_ref(state):
+    return state.get('discussion_report_source')
 
 
 def discussion_report_delivery_history(previous, current):
@@ -2042,10 +2249,10 @@ def discussion_report_delivery_history(previous, current):
     history = dict(history) if isinstance(history, dict) else {}
     old_source = previous.get('discussion_report_delivery_source')
     if nonempty_text(old_source):
-        old_hash = discussion_report_hash(previous)
-        if (old_hash != discussion_report_hash(current) or
+        old_request = discussion_report_ref(previous)
+        if (old_request != discussion_report_ref(current) or
                 old_source != current.get('discussion_report_delivery_source')):
-            history.setdefault(old_source, old_hash)
+            history.setdefault(old_source, old_request)
     return history
 
 
@@ -2053,7 +2260,7 @@ def has_discussion_report_delivery(state):
     return (nonempty_text(state.get('discussion_report_delivery_source'))
             and nonempty_text(state.get('discussion_report_source'))
             and nonempty_text(state.get('discussion_report_result'))
-            and state.get('discussion_report_delivery_sha256') == discussion_report_hash(state))
+            and state.get('discussion_report_delivery_ref') == discussion_report_ref(state))
 
 
 def current_discussion_report(state):
@@ -2072,15 +2279,34 @@ def corrects_discussion_pause(previous, current):
 
 
 def discussion_review_context(state):
-    fields = ('phase', 'status', 'next_action', 'wait_evidence', 'wait_reason', 'wait_decision_id',
-              'discussion_report_source', 'discussion_report_result', 'discussion_report_dependency_id',
-              'discussion_report_delivery_source', 'discussion_report_delivery_sha256',
-              'discussion_question_waiver_source', 'discussion_pause_scope', 'discussion_pause_correction',
-              'operations', 'interruptions', 'discussion_coverage', 'discussion_closure_question_source',
-              'discussion_closure_source', 'plan_request_source', 'read_only_scope', 'plan', 'goals')
-    questions = [(row.get('id'), row.get('question')) for row in (state.get('decisions') or [])
-                 if isinstance(row, dict) and row.get('status') == 'pending']
-    return authorization_hash([discussion_scope_hash(state), questions, *(state.get(field) for field in fields)])
+    fields = ('phase', 'status', 'action_revision', 'wait_evidence', 'wait_decision_id',
+              'discussion_report_source', 'discussion_report_dependency_id',
+              'discussion_report_delivery_source', 'discussion_report_delivery_ref',
+              'discussion_question_waiver_source', 'discussion_pause_scope',
+              'discussion_closure_question_source', 'discussion_closure_source', 'plan_request_source',
+              'plan_revision_source')
+    context = {field: state.get(field) for field in fields}
+    context['scope_ref'] = discussion_scope(state)
+    context['coverage_current'] = has_discussion_coverage(state)
+    coverage = state.get('discussion_coverage')
+    context['coverage_source'] = coverage.get('source') if isinstance(coverage, dict) else None
+    context['report_ready'] = nonempty_text(state.get('discussion_report_result'))
+    context['operations'] = structural_rows(
+        state.get('operations'), ('reference', 'status', 'evidence', 'blocks_next', 'independent_of_wait'))
+    context['interruptions'] = structural_rows(
+        state.get('interruptions'), ('status', 'return_question_source', 'return_answer', 'result_delivery_source'))
+    context['interruption_order'] = list(context['interruptions'])
+    plan, goals = state.get('plan'), state.get('goals')
+    if isinstance(plan, dict):
+        context['plan'] = {key: plan.get(key) for key in
+                           ('presented', 'presentation_id', 'evidence', 'draft_presented', 'draft_for_request')}
+        context['plan']['steps'] = structural_rows(plan.get('steps'), ('status', 'meaning_revision'))
+        context['plan']['step_order'] = list(context['plan']['steps'])
+    if isinstance(goals, dict):
+        context['goals'] = {key: goals.get(key) for key in ('presented', 'presentation_id', 'evidence')}
+        for key in ('included', 'excluded'):
+            context['goals'][key] = structural_rows(goals.get(key), ('meaning_revision',))
+    return context
 
 
 def validate_decision_groups(groups, decisions):
@@ -2102,8 +2328,7 @@ def validate_decision_groups(groups, decisions):
             return ['a decision may appear only once in ordered groups']
         seen_items.update(items)
         excerpts = [by_id[item].get('group_quote') for item in items]
-        if (any(not isinstance(quote, str) or not quote.strip() for quote in excerpts)
-                or ''.join(''.join(quote.split()) for quote in excerpts) != ''.join(source.split())):
+        if any(not nonempty_text(quote) for quote in excerpts):
             return ['decision group items must cover the complete source in order: ' + ident]
     return []
 
@@ -2238,7 +2463,7 @@ def route(s, *, historical_view=False):
     if errors:
         return {'action': 'repair_state', 'errors': errors}
     if current_discussion_report(s) and s.get('discussion_report_delivery_source'):
-        return {'action': 'repair_state', 'discussion_report_sha256': discussion_report_hash(s),
+        return {'action': 'repair_state', 'discussion_report_ref': discussion_report_ref(s),
                 'errors': ['bind the verified delivery to this report or clear the unverified delivery source']}
     status = s['status']
     independent = s.get('independent_action')
@@ -2324,7 +2549,7 @@ def route(s, *, historical_view=False):
         if current_discussion_report(s):
             if nonempty_text(s.get('discussion_report_result')):
                 return {'action': 'discussion_report', 'next_action': s['next_action'],
-                        'discussion_report_sha256': discussion_report_hash(s)}
+                        'discussion_report_ref': discussion_report_ref(s)}
             if independent_action_allowed(s):
                 return {'action': 'continue_local', 'next_action': s['independent_action']}
             dependency_id = s.get('discussion_report_dependency_id')
@@ -2369,7 +2594,7 @@ def route(s, *, historical_view=False):
             action = pending_plan_request_action(s)
             if action:
                 return {'action': action}
-            return {'action': 'check_coverage', 'coverage_scope_sha256': discussion_scope_hash(s)}
+            return {'action': 'check_coverage', 'coverage_scope_ref': discussion_scope(s)}
         if s.get('plan_required', True) and (s['phase'] == 'discussion' or not s['plan']['presented']):
             return {'action': ('present_plan' if discussion_transition_confirmed(s)
                                else 'request_plan_transition')}
@@ -2384,6 +2609,24 @@ def route(s, *, historical_view=False):
         result['authorization_missing'] = list(missing)
         result['authorization_options'] = authorization_options(s, missing)
     return result
+
+
+def recover_receipt(state, recovery):
+    """Reindex a documented earlier start without advancing any step or authorizing a change."""
+    if (not isinstance(state, dict) or state.get('execution_begun') is not True
+            or not nonempty_text(state.get('execution_receipt'))
+            or state.get('phase') not in ('execution', 'verification', 'review')
+            or not isinstance(recovery, dict) or not nonempty_text(recovery.get('begin_source'))
+            or recovery.get('task_id') != state.get('task_id')
+            or recovery.get('grant_and_progress_verified') is not True):
+        return {'ok': False, 'errors': ['recover the original start, authorization and progress from records']}
+    restored = dict(state, execution_receipt=execution_receipt(state))
+    errors = validate(restored)
+    if not errors:
+        errors.extend(validate_authorization_evidence(restored))
+    if errors:
+        return {'ok': False, 'errors': errors}
+    return {'ok': True, 'state': restored, 'begin_source': recovery['begin_source']}
 
 
 def begin_execution(s, previous=None):
@@ -2441,7 +2684,7 @@ def begin_execution(s, previous=None):
             old_steps = {step['id']: step for step in previous['plan']['steps']}
             for step in progressed:
                 old = old_steps.get(step.get('id'), {})
-                if (old.get('action') != step.get('action') or
+                if (old.get('meaning_revision') != step.get('meaning_revision') or
                         old.get('status') != step.get('status') or
                         old.get('evidence') != step.get('evidence')):
                     errors.append('renewed begin must preserve evidenced progress: ' + str(step.get('id')))
@@ -2480,27 +2723,20 @@ def validate_execution_confirmation(previous, current, *, renewing):
         errors.append('first begin requires the same plan and goals as previously presented')
     if renewing:
         for key in changed_content:
-            if not has_new_source(new[key]['evidence'], old[key]['evidence'], normalize_spacing=True):
+            if not fresh_message(new[key]['evidence'], old[key]['evidence']):
                 errors.append('renewed begin requires new presentation evidence for changed ' + key)
-        changed_scope = any(
-            {item for item in old['execution_scope'][key] if isinstance(item, str)} !=
-            {item for item in new['execution_scope'][key] if isinstance(item, str)}
-            for key in ('allowed_paths', 'allowed_actions')
-            if isinstance(old['execution_scope'].get(key), list) and
-            isinstance(new['execution_scope'].get(key), list)
-        )
+        changed_scope = old['execution_scope']['allowed_paths'] != new['execution_scope']['allowed_paths']
         if not changed_scope and not changed_content:
             return errors
         if changed_scope and 'plan' not in changed_content:
             errors.append('renewed begin requires new plan presentation for changed execution scope')
     old_gates = old['gates'] if isinstance(old['gates'], dict) else {}
     new_gates = new['gates'] if isinstance(new['gates'], dict) else {}
-    earlier_sources = ([old_gates.get('execution')] if renewing else
-                       [*old_gates.values(), previous.get('plan_request_source'),
-                        previous.get('discussion_closure_source')])
-    earlier_sources.extend(new[key][field] for key in ('plan', 'goals')
-                           for field in ('evidence', 'presentation_id'))
-    if any(not has_new_source(new_gates.get('execution'), source, normalize_spacing=True)
+    earlier_sources = [*old_gates.values(), previous.get('plan_request_source'),
+                       previous.get('discussion_closure_source'), old['execution_scope'].get('source')]
+    earlier_sources.extend(snapshot[key][field] for snapshot in (old, new)
+                           for key in ('plan', 'goals') for field in ('evidence', 'presentation_id'))
+    if any(not fresh_message(new_gates.get('execution'), source)
            for source in earlier_sources):
         errors.append('begin requires a new user execution confirmation after presentation')
     return errors
@@ -2519,7 +2755,9 @@ def validate_authorization_evidence(state):
     errors = []
     for gate in AUTHORIZATION_GATES:
         entry = evidence.get(gate)
-        if (not isinstance(entry, dict) or set(entry) != {'source', 'answer', 'decision'}
+        shared = gate == 'subagents' and gates.get('execution') == gates.get('subagents')
+        if (not isinstance(entry, dict) or not (set(entry) == {'source', 'answer', 'decision'}
+                or shared and set(entry) == {'source', 'decision'})
                 or any(not isinstance(value, str) or not value.strip() for value in entry.values())
                 or entry['source'] != gates.get(gate)):
             errors.append(gate + ' requires the actual user answer and its assessed decision bound to the gate source')
@@ -2527,23 +2765,19 @@ def validate_authorization_evidence(state):
         allowed = ('start',) if gate == 'execution' else (review, 'delegated')
         if entry['decision'] not in allowed:
             errors.append(gate + ' assessment does not authorize the recorded action')
-    if not errors and all(isinstance(evidence.get(gate), dict) for gate in AUTHORIZATION_GATES):
-        execution, independent = (evidence[gate] for gate in AUTHORIZATION_GATES)
-        if execution.get('source') == independent.get('source') and execution.get('answer') != independent.get('answer'):
-            errors.append('the same authorization source must retain the same complete user answer')
     return errors
 
 
 def review_matches_draft(reply, review):
-    return (isinstance(reply, str) and bool(reply.strip()) and isinstance(review, dict)
-            and review.get('reviewed_reply_sha256') == hashlib.sha256(reply.encode('utf-8')).hexdigest())
+    return (nonempty_text(reply) and isinstance(review, dict)
+            and review.get('actual_reply_reviewed') is True)
 
 
 def discussion_reviewer_errors(state, review):
     reviewer = state.get('discussion_reviewer')
     if not isinstance(reviewer, dict) or not isinstance(review, dict):
         return []
-    if review.get('reviewed_context_sha256') != discussion_review_context(state):
+    if review.get('reviewed_context') != discussion_review_context(state):
         return ['discussion reviewer must address the current state and next action']
     if review.get('reviewer') == 'independent':
         if (review.get('agent_id') != reviewer.get('agent_id')
@@ -2588,7 +2822,7 @@ def validate_plan_final(state, reply, payload, routed):
         return ['formal plan supplement has pending decisions, unchecked coverage, or a blocking operation']
     requirements = payload.get('plan_coverage')
     review = payload.get('semantic_review')
-    errors = validate_plan_coverage(requirements)
+    errors = validate_plan_coverage(requirements, state)
     if action == 'present_plan' and not state['plan']['presented']:
         errors.extend(discussion_reviewer_errors(state, review))
     if not review_matches_draft(reply, review):
@@ -2597,17 +2831,33 @@ def validate_plan_final(state, reply, payload, routed):
         review, 'formal_plan', extra_checks=('coverage_complete', 'conditions_and_results_match', 'no_scope_drift'))
 
 
-def validate_plan_coverage(requirements):
+def validate_plan_coverage(requirements, state):
     if not isinstance(requirements, list) or not requirements:
         return ['formal plan requires a nonempty plan_coverage list']
-    return [f'plan_coverage[{index}] requires source, trigger, and expected'
-            for index, requirement in enumerate(requirements)
-            if not isinstance(requirement, dict) or any(
-                not isinstance(requirement.get(field), str) or not requirement[field].strip()
-                for field in ('source', 'trigger', 'expected'))]
+    steps, goals, sources = set(), set(), set()
+    for index, row in enumerate(requirements):
+        if (not isinstance(row, dict) or not all(nonempty_text(row.get(k)) for k in ('source', 'trigger', 'expected'))
+                or not valid_ids(row.get('step_ids')) or not valid_ids(row.get('goal_ids'))
+                or not valid_ids(row.get('requirement_ids'))):
+            return [f'plan_coverage[{index}] requires source, trigger, expected and linked requirement_ids, step_ids, goal_ids']
+        steps.update(row['step_ids'])
+        goals.update(row['goal_ids'])
+        sources.update(row['requirement_ids'])
+    errors = []
+    for key, field, linked in (('plan', 'steps', steps), ('goals', 'included', goals)):
+        obj = state.get(key)
+        rows = obj.get(field) if isinstance(obj, dict) else None
+        if not isinstance(rows, list) or not rows:
+            errors.append('formal plan requires proposed ' + key + '.' + field)
+        elif linked != {r['id'] for r in rows if isinstance(r, dict) and nonempty_text(r.get('id'))}:
+            errors.append('plan_coverage must match ' + key + '.' + field)
+    for item in state.get('confirmed_requirements') or []:
+        if isinstance(item, dict) and nonempty_text(item.get('id')) and item['id'] not in sources:
+            errors.append('plan_coverage missing requirement ' + item['id'])
+    return errors
 
 
-def matches_file_quote(reference):
+def has_file_reference(reference):
     path, line, quote = (reference.get(key) for key in ('path', 'line', 'quote'))
     if not (isinstance(path, str) and Path(path).is_absolute() and type(line) is int and line > 0
             and isinstance(quote, str) and quote.strip() and len(quote.splitlines()) == 1):
@@ -2616,9 +2866,9 @@ def matches_file_quote(reference):
         source_path = Path(path)
         if source_path.is_file():
             with source_path.open(encoding='utf-8') as source:
-                for number, text in enumerate(source, 1):
+                for number, _ in enumerate(source, 1):
                     if number == line:
-                        return quote.strip() in text
+                        return True
     except (OSError, UnicodeError, ValueError):
         pass
     return False
@@ -2630,7 +2880,9 @@ def question_basis_errors(basis):
             not isinstance(basis.get(key), str) or not basis[key].strip() for key in required):
         return ['discussion decision requires question_basis with behavior_scope, source, requirement_source, and remaining_choice']
     observed = basis.get('observed_behavior')
-    if not isinstance(observed, dict) or observed.get('scope') != basis['behavior_scope']:
+    if (not isinstance(observed, dict) or not nonempty_text(observed.get('scope'))
+            or ('scope_id' in basis or 'scope_id' in observed)
+            and (not nonempty_text(basis.get('scope_id')) or observed.get('scope_id') != basis['scope_id'])):
         return ['question_basis observation must identify the same entry, action, and state']
     trigger = basis.get('decision_trigger')
     if (not isinstance(trigger, dict) or trigger.get('kind') not in
@@ -2667,7 +2919,7 @@ def question_basis_errors(basis):
         if implementation_kind == 'implemented' and not nonempty_text(trigger.get('open_choice_source')):
             return ['question_basis current implementation does not establish a new choice; carry the observed result forward and ask the next unresolved item unless a source conflicts on the same behavior or explicitly requests changing it']
         if implementation_kind == 'incomplete':
-            if not has_new_source(observed.get('gap'), observed['result'], normalize_spacing=True):
+            if not nonempty_text(observed.get('gap')):
                 return ['question_basis incomplete implementation requires the agreed result missing from this same entry and state']
             reference = observed.get('gap_requirement')
             if not isinstance(reference, dict):
@@ -2676,14 +2928,14 @@ def question_basis_errors(basis):
                 grounded = isinstance(reference['user_quote'], str) and bool(reference['user_quote'].strip())
             else:
                 implementation_path = implementation.get('path')
-                grounded = (matches_file_quote(reference)
+                grounded = (has_file_reference(reference)
                             and (reference['line'] != implementation.get('line')
                                  or not isinstance(implementation_path, str)
                                  or Path(reference['path']).resolve() != Path(implementation_path).resolve()))
             if not grounded:
                 return ['question_basis incomplete implementation requires a direct quote of the same-entry requirement not met']
-    return [] if matches_file_quote(implementation) else [
-        'question_basis implementation quote does not match the cited file and line']
+    return [] if has_file_reference(implementation) else [
+        'question_basis implementation requires an existing file and line']
 
 
 def validate_semantic_review(review, kind, decision_id=None, extra_checks=()):
@@ -2727,7 +2979,7 @@ def validate_semantic_review(review, kind, decision_id=None, extra_checks=()):
 
 
 def validate_choice_basis(basis, decisions):
-    resolved = {item['id']: item.get('value') or item.get('subject') for item in decisions
+    resolved = {item['id'] for item in decisions
                 if isinstance(item, dict) and isinstance(item.get('id'), str)
                 and item.get('status') in ('decided', 'delegated', 'excluded') and item.get('source')}
     if not resolved and isinstance(basis, dict) and set(basis) == {'no_material_choice_reason'}:
@@ -2741,10 +2993,10 @@ def validate_choice_basis(basis, decisions):
         if not isinstance(item, dict) or not isinstance(item.get('choice'), str) or not item['choice'].strip():
             return ['choice_basis requires a specific choice']
         ident = item.get('decision_id')
-        if not isinstance(ident, str) or resolved.get(ident) != item['choice']:
+        if not isinstance(ident, str) or ident not in resolved or ident in cited:
             return ['choice_basis requires a resolved decision with a source']
         cited.add(ident)
-    if cited != resolved.keys():
+    if cited != resolved:
         return ['choice_basis must cover all resolved decisions']
     return []
 
@@ -2788,7 +3040,7 @@ def closure_overview(rows, decisions, history=()):
 
 def validate_closure_reply(reply, handoff, state, recorded_graph=None, *, verified_sources=None,
                            recorded_table=None):
-    """Bind every visible requirement to its confirmed wording and approach evidence."""
+    """Check the records and overview structure supporting the semantic review."""
     review = handoff.get('semantic_review')
     if not isinstance(review, dict):
         return ['closure requires a semantic review']
@@ -2846,8 +3098,6 @@ def validate_closure_reply(reply, handoff, state, recorded_graph=None, *, verifi
         body = [line.strip() for line in reply.splitlines() if line.strip()]
         if any(key not in identifiers for row in rows for key in row[-1]):
             return ['overview dependency must reference a displayed requirement']
-        if len({' '.join(row[1].split()) for row in rows}) != len(rows):
-            return ['overview needs distinct business labels; qualify matching names with business_context']
         if any(not isinstance(row.get('subject'), str) or not row['subject'].strip() for row in resolved):
             return ['discussion graph branches require a decision subject']
         if any(not re.fullmatch(r' {0,3}```(?:mermaid)?[ \t]*', line)
@@ -2891,7 +3141,19 @@ def validate_closure_reply(reply, handoff, state, recorded_graph=None, *, verifi
                 end = start + 1
                 while end < len(body) and body[end].startswith('|'):
                     end += 1
-            if body[start:end] != block:
+            shown = body[start:end]
+            if title == '讨论图':
+                matches = (len(shown) >= 3 and shown[-1] == '```'
+                           and discussion_graph_structure(shown[1:-1]) == discussion_graph_structure(block[1:-1]))
+            else:
+                actual_rows = [table_cells(line) for line in shown[1:]]
+                expected_rows = [table_cells(line) for line in block[1:]]
+                matches = (len(actual_rows) == len(expected_rows) and bool(actual_rows)
+                           and len(actual_rows[0]) == 4
+                           and all(re.fullmatch(r':?-{3,}:?', cell) for cell in actual_rows[0])
+                           and all(len(actual) == 4 and all(actual) and actual[-1] == expected[-1]
+                                   for actual, expected in zip(actual_rows[1:], expected_rows[1:])))
+            if not matches:
                 return ['task overview must show the graph and table from the same closure records']
             if start and body[start - 1] == title:
                 start -= 1
@@ -2916,9 +3178,9 @@ def validate_selected_approach(approach, decisions):
     decision = next((item for item in decisions if isinstance(item, dict)
                      and item.get('id') == approach.get('decision_id')
                      and item.get('status') in ('decided', 'delegated')), None)
-    quote = approach.get('source_quote')
-    if (not decision or not isinstance(quote, str) or not quote.strip()
-            or not isinstance(decision.get('source'), str) or quote not in decision['source']):
+    if (not decision or not nonempty_text(approach.get('source_quote'))
+            or not nonempty_text(decision.get('source'))
+            or ('source' in approach and approach['source'] != decision['source'])):
         return ['approach_basis must cite the selected approach and its source quotation']
     return []
 
@@ -3144,21 +3406,23 @@ STATE_REPAIR_HINTS = {
         'wait_evidence', '必须引用已经实际发出的那道待答问题。拟发问题必须先走提问交接，禁止在问题发出前记为等待用户。'),
     'resuming paused task requires source': (
         'resume_source', '先核对原话是否确实暂停讨论。若仅限制收口或执行，引用原暂停来源和误判原因纠正状态，无须向用户索取恢复。真实暂停才核对实际恢复指令。'),
+    'tracking_transfer requires lossless fallback with notice_index before transfer_index': (
+        'tracking_transfer', '从实际消息及操作序列核实告知、切换顺序和状态保留情况。缺记录先补查，禁止编造序号或重复索取原授权。'),
     'changed goal tracking requires a new confirmation source': (
         'goal_tracking_confirmation_source', '必须核对当前目标跟踪方式是否实际变更。未变时必须沿用有效设置。'
-        '确实改用降级方式时，必须先取得并引用对应确认。'),
+        '无损切换记录 tracking_transfer 和真实能力证据，涉及损失或变更先取得决定。'),
     'plan step action cannot change without a new plan': (
         'plan.steps', '必须核对动作变化对应的计划修订。只有状态或证据变化时，必须沿用原动作。'
         '动作确实变更时，必须用实际修订来源更新计划，并保留未受影响的步骤进度。'),
     'discussion review must bind the complete reply': (
-        'discussion_handoff.semantic_review.reviewed_reply_sha256',
-        '按实际证据语义复核完整 draft_reply，再填其 UTF-8 SHA-256。正文改动后重新复核。'),
+        'discussion_handoff.semantic_review.actual_reply_reviewed',
+        '按实际证据语义复核完整 draft_reply，再填 actual_reply_reviewed:true。正文实质变化时重新复核受影响内容。'),
     'discussion semantic review check failed: requirements_covered': (
         'discussion_handoff.semantic_review.checks.requirements_covered',
         '逐项对照已确认要求、做法和验法。补齐遗漏或修正正文，再语义复核。'),
     'approach_basis must cite the selected approach and its source quotation': (
         'discussion_handoff.approach_basis.source_quote',
-        'decision_id 必须指向已决定或已落实委托的记录；source_quote 必须逐字摘自该记录的 source。'
+        'decision_id 必须指向已决定或已落实委托的记录，复核者须核对 source_quote 与记录来源的含义。'
         '若 source 仅保存用户原话的一段，引用这一段，不能改用未保存在其中的整条消息。'
         '不得编造或扩写用户来源来通过检查。'),
     'self-reviewed closure requires approach_basis for the actual solution': (
@@ -3167,7 +3431,7 @@ STATE_REPAIR_HINTS = {
         '填写其 decision_id 与原决定来源摘录 source_quote。'
         '采用依据必须覆盖做法与委托范围，不能用调研事实冒充采用决定。'),
     'completion evidence required': (
-        'completion_evidence', '必须引用已发生的交付或完成证据。仍待在回复中交付的内容，必须先实际交付，再按实际事件同步。'),
+        'completion_evidence', '必须用 kind、source 和对应 current_product 的 product 引用已发生的交付事件。仍待在回复中交付的内容，必须先实际交付，再按实际事件同步。'),
 }
 
 
@@ -3179,7 +3443,7 @@ def changed_goal_ids(previous, current):
         if not isinstance(record, dict):
             return {}
         return {
-            item['id']: (group, item)
+            item['id']: (group, item.get('kind'), item.get('meaning_revision'))
             for group in ('included', 'excluded')
             for item in (record.get(group) if isinstance(record.get(group), list) else [])
             if isinstance(item, dict) and isinstance(item.get('id'), str)
@@ -3306,7 +3570,7 @@ def intake(payload):
                'instruction': '仍处于目标确认。用一两句话确认用户想做什么、希望得到什么结果，细节留到后续。'
                               '发送前对照用户原话和已经认可的目标，保留会改变交付的范围、环境、保存位置及权限限制。'
                               '遗漏这类边界时先修正总体目标，再取得对应的新确认问句。'
-                              '结合实际问答判断总体目标是否获认可，禁止按词语识别答复。只交付已授权的只读查证结果和当前目标确认问题，'
+                              '结合实际问答判断总体目标是否获认可，禁止按词语识别答复。整条开场只交代影响方向的查证发现或材料边界和当前目标确认问题，问句前也不罗列材料细节，'
                               '等待用户答复，禁止使用讨论阶段标题或生成任务树。'}
     if 'confirmation_source' not in payload:
         return waiting
@@ -3363,7 +3627,7 @@ def fenced_markdown(lines):
 
 
 def contains_internal_overview(reply, recorded_graph=None):
-    # Compare the known view or its machine structure, never captions or prose.
+    # Recognize the internal view by its machine structure.
     text = re.sub(r'(?m)^[ \t]*(?:>[ \t]*)+', '', reply)
     blocks, prose, _ = fenced_markdown(text.splitlines())
     if any(table_cells(line) == REQUIREMENT_COLUMNS for line in prose):
@@ -3372,7 +3636,7 @@ def contains_internal_overview(reply, recorded_graph=None):
         if info != 'mermaid':
             continue
         graph = '\n'.join(line for line in lines if not line.lstrip().startswith('%%')).strip()
-        if recorded_graph and graph == recorded_graph.strip():
+        if recorded_graph and discussion_graph_structure(graph.splitlines()) == discussion_graph_structure(recorded_graph.splitlines()):
             return True
         if not re.match(r'^(?:flowchart|graph)\s+(?:TD|TB|LR|RL|BT)\b', graph):
             continue
@@ -3442,10 +3706,12 @@ def read_discussion_record(record, *, readback=None, decision_ids=(), saved_chec
                            if not re.search(r'(?<![\w-])' + re.escape(ident) + r'\s*[\[({]', graph))
     if missing_nodes:
         raise ValueError('requirement table references missing graph decision nodes: ' + ', '.join(missing_nodes))
-    for label, field in [('本轮消息', 'turn_id'), ('本轮答复', 'answer')]:
-        values = [line[len(label) + 1:].strip() for line in prose if line.startswith(label + '：')]
-        if values != [record[field]]:
-            raise ValueError(f'missing, duplicate or stale {field} in summary')
+    turn_ids = [line.removeprefix('本轮消息：').strip() for line in prose if line.startswith('本轮消息：')]
+    if turn_ids != [record['turn_id']]:
+        raise ValueError('missing, duplicate or stale turn_id in summary')
+    answers = [line.removeprefix('本轮答复：').strip() for line in prose if line.startswith('本轮答复：')]
+    if len(answers) != 1 or not answers[0]:
+        raise ValueError('missing or duplicate answer in summary')
     if readback is not None:
         readback.extend({'start': start, 'end': end, 'text': '\n'.join(lines[start - 1:end])}
                         for start, end in ranges)
@@ -3458,25 +3724,39 @@ def read_discussion_record(record, *, readback=None, decision_ids=(), saved_chec
     return graph
 
 
-def check_archived_branches(graph, history):
-    """Check the recorded branch joins against the Markdown that will survive recovery."""
-    if not history:
-        return
+def discussion_graph_parts(lines):
     node_label = re.compile(r'([\w-]+)\[("[^"]*"|[^\]]*)\]')
     connection = re.compile(
         r'(?<![\w-])(?=([\w-]+)\s*(?:-->|-\.->|-\.[ \t]+[^<>\n|]+?[ \t]+\.->)'
         r'\s*(?:\|([^|]*)\|\s*)?([\w-]+))')
     nodes = set()
     edges = {}
-    neighbors = {}
-    for line in graph.splitlines():
+    for line in lines:
         # Parse joins outside node captions, including chained joins on one line.
         nodes.update(label[1] for label in node_label.finditer(line))
         outline = node_label.sub(r'\1', line)
         for source, caption, target in connection.findall(outline):
             edges[source, target] = caption.strip('"')
-            neighbors.setdefault(source, set()).add(target)
-            neighbors.setdefault(target, set()).add(source)
+    return nodes, edges
+
+
+def discussion_graph_structure(lines):
+    content = [line.strip() for line in lines if line.strip() and not line.lstrip().startswith('%%')]
+    nodes, edges = discussion_graph_parts(content[1:])
+    extensions = [line.split(maxsplit=1)[0] for line in content[1:]
+                  if not any(discussion_graph_parts([line]))]
+    return (content[0].split() if content else [], nodes, set(edges), extensions)
+
+
+def check_archived_branches(graph, history):
+    """Check the recorded branch joins against the Markdown that will survive recovery."""
+    if not history:
+        return
+    nodes, edges = discussion_graph_parts(graph.splitlines())
+    neighbors = {}
+    for source, target in edges:
+        neighbors.setdefault(source, set()).add(target)
+        neighbors.setdefault(target, set()).add(source)
     for entry in history:
         branch = entry['id']
         origin = entry['origin']
@@ -3484,8 +3764,7 @@ def check_archived_branches(graph, history):
             raise ValueError('archived branch and its original discussion node must remain in the tree')
         if entry['relation'] == 'related':
             target = entry['target']
-            if ((origin, branch) not in edges or (branch, target) not in edges
-                    or edges[branch, target] not in (entry['impact'], mermaid_text(entry['impact']))):
+            if (origin, branch) not in edges or not nonempty_text(edges.get((branch, target))):
                 raise ValueError('archived related branch requires its original fork, merge and impact')
         else:
             # A detached conversation can have several connected steps of its own.
@@ -3515,8 +3794,9 @@ def check_final_record(record, history=(), *, readback=None, decision_ids=(), sa
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Inspect workflow state or use record-check --help for a summary.')
-    modes = ('intake', 'check', 'next', 'begin', 'final')
+    parser = argparse.ArgumentParser(description='Inspect workflow state or use record-check --help for a summary.',
+        epilog='JSON 输入示例见 references/workflow-control.md。先按当前阶段调用，再按返回错误定位问题。')
+    modes = ('recover-receipt', 'host-draft', 'intake', 'check', 'next', 'begin', 'final')
     if sys.argv[1:2] == ['record-check']:
         parser.prog += ' record-check'
         for flag in ('--project', '--summary', '--turn-id', '--answer'):
@@ -3543,6 +3823,19 @@ def main():
         else:
             with open(args.state, encoding='utf-8') as f:
                 payload = json.load(f)
+
+        if args.mode == 'recover-receipt':
+            if not isinstance(payload, dict) or set(payload) != {'state', 'recovery'} or args.previous_state:
+                raise ValueError('recover-receipt requires the original state and recovery evidence only')
+            result = recover_receipt(payload['state'], payload['recovery'])
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result['ok'] else 1
+
+        if args.mode == 'host-draft':
+            if not isinstance(payload, dict) or not isinstance(payload.get('goals'), dict) or 'included' not in payload['goals']:
+                raise ValueError('host-draft requires goals.included')
+            print(json.dumps(host_draft(payload), ensure_ascii=False))
+            return 0
 
         if args.mode == 'intake':
             if args.previous_state or args.emit_state:
@@ -3622,7 +3915,7 @@ def main():
                         payload.get('discussion_record'), state.get('branch_history', []),
                         readback=discussion_readback, decision_ids=[item['id'] for item in state.get('decisions', [])],
                         saved_checkpoint=saved_checkpoint)
-                    if saved_checkpoint and saved_checkpoint != state:
+                    if saved_checkpoint:
                         errors.extend(validate_transition(saved_checkpoint, state))
                 errors.extend(validate_discussion_final(state, draft_reply, discussion_handoff, recorded_graph,
                                                        previous=previous))
@@ -3649,15 +3942,15 @@ def main():
         elif result.get('action') in GUIDANCE:
             result['instruction'] = GUIDANCE[result['action']]
         if args.mode == 'next' and not errors and state.get('phase') in ('discussion', 'planning'):
-            result.setdefault('coverage_scope_sha256', discussion_scope_hash(state))
+            result.setdefault('coverage_scope_ref', discussion_scope(state))
             if state.get('discussion_reviewer'):
-                result['review_context_sha256'] = discussion_review_context(state)
+                result['review_context'] = discussion_review_context(state)
         if args.mode == 'final':
             result['scope'] = 'structure_and_changes_and_reply' if previous is not None else 'structure_and_reply'
             if result['ok']:
                 result['draft_reply'] = draft_reply
                 if routed.get('action') == 'discussion_report':
-                    result['discussion_report_sha256'] = routed['discussion_report_sha256']
+                    result['discussion_report_ref'] = routed['discussion_report_ref']
         else:
             result['scope'] = 'structure_and_changes' if previous is not None else 'structure_only'
         add_error_diagnostics(result, state, previous)

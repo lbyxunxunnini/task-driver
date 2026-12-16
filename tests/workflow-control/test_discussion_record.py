@@ -14,7 +14,7 @@ def prepare_reviewed(root, summary, request):
     preview = record.prepare(root, summary, request)
     if preview.get('action') == 'check_coverage':
         request = dict(request, patch=dict(request['patch'], discussion_coverage={
-            'scope_sha256': preview['coverage_scope_sha256'],
+            'scope_ref': preview['coverage_scope_ref'],
             'source': request['turn']['id'],
             'findings': '测试中逐项比对了当前要求、来源、做法和验法',
         }))
@@ -55,9 +55,9 @@ flowchart TD
         source = 'PDF。只要一页，标题写本周工作总结。排版仍由你决定。\n'
         (self.root / 'user.txt').write_text(source)
         self.ref = dict(source_id='current', start=1, end=1)
-        self.request = dict(expected_summary_sha256=record.digest(self.original),
-                            legacy_state=dict(path='legacy.json', sha256=record.digest(legacy)),
-                            sources=[dict(id='current', path='user.txt', sha256=record.digest(source))],
+        self.request = dict(record_revision=record.read_revision(self.summary),
+                            legacy_state=dict(path='legacy.json'),
+                            sources=[dict(id='current', path='user.txt')],
                             turn=dict(id='用户第5条', **self.ref),
                             patch=dict(status='continue', next_action='收口确认', decisions=[
                                 dict(id='D1', status='decided', value='PDF', source_ref=self.ref,
@@ -67,8 +67,9 @@ flowchart TD
         return prepare_reviewed(self.root, self.summary, self.request)
 
     def review(self, preview):
-        return dict(record_sha256=preview['record_sha256'], draft_sha256=preview['draft_sha256'],
-                    semantic_review=dict(reviewer='main', status='pass', target='plan_transition',
+        return dict(record_revision=preview['record_revision'],
+                    semantic_review=dict(actual_reply_reviewed=True, reviewed_context=preview['review_context'],
+                                         reviewer='main', status='pass', target='plan_transition',
                                          source='已核对当前用户原话及完整草稿',
                                          question_basis=dict(behavior_scope='打开本地周报后按读者核对交付方式',
                                                              source_ref=self.ref,
@@ -82,6 +83,20 @@ flowchart TD
                                              key: True for key in (
                                                  record.workflow.TRANSITION_REVIEW_CHECKS
                                                  + record.workflow.GENERATED_RECORD_REVIEW_CHECKS)}))
+
+    def test_equivalent_wording_retains_source_and_does_not_record_delivery(self):
+        preview = self.prepare()
+        review = self.review(preview)
+        draft = preview['draft_reply']
+        final = '讨论进度\n\n' + draft
+        review['draft_reply'] = final
+        result = record.finalize(self.root, self.summary, review)
+        self.assertEqual(final, result['draft_reply'])
+        self.assertFalse(result['delivery_recorded'])
+        review['semantic_review']['checks']['source_meaning_preserved'] = False
+        rejected = record.finalize(self.root, self.summary, review)
+        self.assertFalse(rejected['ok'])
+        self.assertIn('discussion semantic review check failed: source_meaning_preserved', rejected['errors'])
 
     def test_roundtrip_keeps_history_ids_and_does_not_record_delivery(self):
         preview = self.prepare()
@@ -108,12 +123,12 @@ flowchart TD
         })
         result_text = '旧档案按月归档。'
         request = {
-            'expected_summary_sha256': initial['record_sha256'],
+            'record_revision': initial['record_revision'],
             'turn': {'id': '用户第3条', 'answer': '先交归档梳理，暂缓正式计划。'},
             'patch': {
                 'phase': 'discussion', 'analysis_complete': True, 'analysis_evidence': '已核对归档规则',
-                'next_action': '交付归档梳理', 'discussion_report_source': '用户第3条：先交归档梳理',
-                'discussion_report_result': result_text,
+                'next_action': '交付归档梳理', 'discussion_report_source': '用户第3条',
+                'discussion_report_ref': '用户第3条', 'discussion_report_result': result_text,
             },
         }
         preview = record.prepare(self.root, summary, request)
@@ -122,8 +137,9 @@ flowchart TD
         self.assertIn('D1', preview['summary_readback'])
         self.assertTrue(preview['draft_reply'].endswith(result_text))
         review = {
-            'record_sha256': preview['record_sha256'], 'draft_sha256': preview['draft_sha256'],
+            'record_revision': preview['record_revision'],
             'semantic_review': {
+                'actual_reply_reviewed': True, 'reviewed_context': preview['review_context'],
                 'reviewer': 'main', 'status': 'pass', 'target': 'discussion_report', 'source': '已核对报告和用户要求',
                 'checks': dict.fromkeys(('result_delivered', 'stage_limit_preserved', 'no_available_work',
                                          'no_user_question') + record.workflow.GENERATED_RECORD_REVIEW_CHECKS, True),
@@ -132,49 +148,50 @@ flowchart TD
         final = record.finalize(self.root, summary, review)
         self.assertTrue(final['ok'], final)
         self.assertFalse(final['delivery_recorded'])
-        self.assertEqual(preview['discussion_report_sha256'], final['discussion_report_sha256'])
+        self.assertEqual('用户第3条', final['discussion_report_ref'])
+        self.assertEqual(preview['discussion_report_ref'], final['discussion_report_ref'])
 
         after_send = record.prepare(self.root, summary, {
-            'expected_summary_sha256': final['record_sha256'],
+            'record_revision': final['record_revision'],
             'turn': {'id': '用户第5条', 'answer': '收到，继续讨论保存期限。'},
             'patch': {
                 'next_action': '讨论保存期限', 'discussion_report_delivery_source': '助手第4条：已发归档梳理',
-                'discussion_report_delivery_sha256': final['discussion_report_sha256'],
+                'discussion_report_delivery_ref': final['discussion_report_ref'],
             },
         })
         self.assertEqual('D1', after_send['decision_id'])
 
         saved = summary.read_text(encoding='utf-8')
         current_record = record.parse_record(saved)
-        current_record['state'].pop('discussion_report_delivery_sha256')
+        current_record['state'].pop('discussion_report_delivery_ref')
         legacy = record.BLOCK.sub(
             lambda _: record.START + '\n```json\n' + json.dumps(current_record, ensure_ascii=False, indent=2)
             + '\n```\n' + record.END, saved, count=1,
         )
         summary.write_text(legacy, encoding='utf-8')
         second_report = record.prepare(self.root, summary, {
-            'expected_summary_sha256': record.digest(legacy),
+            'record_revision': record.read_revision(summary),
             'turn': {'id': '用户第6条', 'answer': '先交权限梳理，暂缓正式计划。'},
             'patch': {
-                'next_action': '交付权限梳理', 'discussion_report_source': '用户第6条：先交权限梳理',
-                'discussion_report_result': '成员可查看，管理员可归档。', 'discussion_report_delivery_source': None,
-                'discussion_report_delivery_sha256': None,
+                'next_action': '交付权限梳理', 'discussion_report_source': '用户第6条',
+                'discussion_report_ref': '用户第6条', 'discussion_report_result': '成员可查看，管理员可归档。', 'discussion_report_delivery_source': None,
+                'discussion_report_delivery_ref': None,
             },
         })
         self.assertEqual('discussion_report', second_report['kind'])
-        self.assertNotEqual(final['discussion_report_sha256'], second_report['discussion_report_sha256'])
+        self.assertNotEqual(final['discussion_report_ref'], second_report['discussion_report_ref'])
         self.assertTrue(second_report['draft_reply'].endswith('成员可查看，管理员可归档。'))
         stale_delivery = {
-            'expected_summary_sha256': second_report['record_sha256'],
+            'record_revision': second_report['record_revision'],
             'turn': {'id': '用户第7条', 'answer': '权限梳理还没收到。'},
             'patch': {
                 'discussion_report_delivery_source': '助手第4条：已发归档梳理',
-                'discussion_report_delivery_sha256': second_report['discussion_report_sha256'],
+                'discussion_report_delivery_ref': second_report['discussion_report_ref'],
             },
         }
         with self.assertRaisesRegex(ValueError, 'a delivery source already belongs to a different discussion report'):
             record.prepare(self.root, summary, stale_delivery)
-        self.assertEqual(second_report['record_sha256'], record.digest(summary.read_bytes()))
+        self.assertEqual(second_report['record_revision'], record.read_revision(summary))
 
     def test_confirmed_intake_creates_one_tree_and_continues_from_first_unresolved_group(self):
         summary = self.root / '.task-driver' / 'new.md'
@@ -194,9 +211,9 @@ flowchart TD
             record.initialize(summary, {**initial, 'confirmation_source': {
                 **initial['confirmation_source'], 'answer': '先查完，我再跟你确认。', 'confirmed_goal': None}})
         self.assertFalse(summary.exists())
-        with self.assertRaisesRegex(ValueError, 'complete source'):
+        with self.assertRaisesRegex(ValueError, 'invalid decision group or missing source item'):
             record.initialize(summary, {**initial, 'decision_groups': [
-                {**initial['decision_groups'][0], 'items': ['B4a']}]})
+                {**initial['decision_groups'][0], 'items': ['B4a', 'missing']}]})
         self.assertFalse(summary.exists())
         result = record.initialize(summary, initial)
         self.assertEqual('continue_analysis', result['action'])
@@ -205,7 +222,7 @@ flowchart TD
         with self.assertRaises(FileExistsError):
             record.initialize(summary, initial)
 
-        request = dict(expected_summary_sha256=result['record_sha256'],
+        request = dict(record_revision=result['record_revision'],
                        turn=dict(id='用户第3条', answer='请核实格式，然后继续'),
                        introduction='导出沿用 PDF。现在还需要确定保留期限。',
                        patch=dict(phase='discussion', analysis_complete=True, analysis_evidence='已核对现有导出文档',
@@ -213,7 +230,7 @@ flowchart TD
                                       dict(id='B4a', status='decided', value='沿用 PDF', source='项目导出规范')]))
         with self.assertRaisesRegex(ValueError, 'current priority.*B4b'):
             record.prepare(self.root, summary, {**request, 'decision_id': 'B5a'})
-        self.assertEqual(result['record_sha256'], record.digest(summary.read_bytes()))
+        self.assertEqual(result['record_revision'], record.read_revision(summary))
         prepared = record.prepare(self.root, summary, request)
         self.assertEqual('B4b', prepared['decision_id'])
         self.assertTrue(prepared['draft_reply'].endswith('保留几天？'))
@@ -230,10 +247,7 @@ flowchart TD
         incorrect = {
             **saved,
             'decisions': [row for row in saved['decisions'] if row['id'] != 'B4b'],
-            'decision_groups': [
-                dict(saved['decision_groups'][0], source='沿用 PDF？', items=['B4a']),
-                saved['decision_groups'][1],
-            ],
+            'decision_groups': saved['decision_groups'],
         }
         draft = '请确定导出文件的名称。'
         payload = {
@@ -243,13 +257,14 @@ flowchart TD
                 'turn_id': '用户第3条', 'answer': '请核实格式，然后继续',
             },
             'discussion_handoff': {'kind': 'decision', 'decision_id': 'B5a',
-                                   'semantic_review': dict(semantic, reviewed_reply_sha256=record.digest(draft))},
+                                   'semantic_review': semantic},
         }
         script = Path(record.__file__).with_name('workflow_control.py')
         checked = subprocess.run([sys.executable, str(script), 'final', '--state', '-'],
                                  input=json.dumps(payload), text=True, capture_output=True, check=False)
         self.assertEqual(1, checked.returncode, checked.stdout)
-        self.assertIn('retain the original decision group item: B4b', json.loads(checked.stdout)['errors'])
+        self.assertTrue(any('B4' in error or 'missing source item' in error
+                            for error in json.loads(checked.stdout)['errors']))
 
     def test_discussion_record_clears_resolved_wait_without_resuming_a_pause(self):
         previous = dict(task_intake={'goal': '导出报告', 'confirmation_source': '已确认'},
@@ -265,12 +280,6 @@ flowchart TD
         paused = record.merge_patch(previous, {**patch, 'status': 'paused', 'wait_reason': '用户要求暂停'})
         self.assertEqual('paused', paused['status'])
 
-    def test_source_bytes_change_is_rejected(self):
-        preview = self.prepare()
-        (self.root / 'user.txt').write_text('允许上传并发送')
-        with self.assertRaisesRegex(ValueError, 'source changed'):
-            record.finalize(self.root, self.summary, self.review(preview))
-
     def test_appended_source_keeps_old_ranges_and_allows_the_new_message(self):
         preview = self.prepare()
         source_path = self.root / 'user.txt'
@@ -280,21 +289,18 @@ flowchart TD
         self.assertTrue(record.finalize(self.root, self.summary, self.review(preview))['ok'])
         request = {
             **self.request,
-            'expected_summary_sha256': preview['record_sha256'],
-            'sources': [{'id': 'next', 'path': 'user.txt', 'sha256': record.digest(appended)}],
+            'record_revision': preview['record_revision'],
+            'sources': [{'id': 'next', 'path': 'user.txt'}],
             'turn': {'id': '用户第6条', 'source_id': 'next', 'start': 2, 'end': 2},
             'patch': {},
         }
         updated = prepare_reviewed(self.root, self.summary, request)
         self.assertIn('后续消息', updated['summary_readback'])
-        self.assertEqual(original, record.source_snapshot(appended, record.digest(original)))
-        self.assertIsNone(record.source_snapshot(b'replaced\n' + appended[len(original):], record.digest(original)))
 
     def test_appended_lf_preserves_an_original_source_ending_in_cr(self):
         source_path = self.root / 'user.txt'
         original = source_path.read_bytes().rstrip(b'\r\n') + b'\r'
         source_path.write_bytes(original)
-        self.request['sources'][0]['sha256'] = record.digest(original)
         preview = self.prepare()
 
         source_path.write_bytes(original + '\n后续消息。\r\n'.encode())
@@ -307,30 +313,28 @@ flowchart TD
             self.prepare()
         self.assertEqual(self.summary.read_text(), self.original)
 
-    def test_original_id_cannot_change_subject(self):
-        self.request['patch']['decisions'][0]['subject'] = '上传权限'
-        with self.assertRaisesRegex(ValueError, 'retain its subject'):
-            self.prepare()
+    def test_original_id_accepts_equivalent_subject_wording(self):
+        self.request['patch']['decisions'][0]['subject'] = '周报的输出格式'
+        preview = self.prepare()
+        self.assertTrue(record.finalize(self.root, self.summary, self.review(preview))['ok'])
 
     def test_freeform_quote_is_not_accepted(self):
         self.request['patch']['decisions'][0]['source'] = '用户允许上传'
         with self.assertRaisesRegex(ValueError, 'source references'):
             self.prepare()
 
-    def test_stale_summary_is_not_overwritten(self):
-        self.summary.write_text(self.original + '\n用户后续编辑\n')
+    def test_stale_revision_is_not_overwritten(self):
+        preview = self.prepare()
         with self.assertRaisesRegex(ValueError, 'current summary'):
             self.prepare()
-        self.assertIn('用户后续编辑', self.summary.read_text())
+        self.assertEqual(preview['record_revision'], record.read_revision(self.summary))
 
-    def test_view_tampering_rejected_even_with_new_hash(self):
+    def test_equivalent_saved_prose_does_not_require_a_new_revision(self):
         preview = self.prepare()
-        text = self.summary.read_text().replace('D1["周报交付格式', 'D1["允许上传', 1)
+        text = self.summary.read_text().replace('周报交付格式', '周报的交付格式', 1)
         self.summary.write_text(text)
-        review = self.review(preview)
-        review['record_sha256'] = record.digest(text)
-        with self.assertRaisesRegex(ValueError, 'generated views'):
-            record.finalize(self.root, self.summary, review)
+        (self.root / 'user.txt').write_text('交付 PDF。仅一页，标题为本周工作总结，排版由你定。\n')
+        self.assertTrue(record.finalize(self.root, self.summary, self.review(preview))['ok'])
 
     def test_semantic_review_is_required_and_failure_remains_failure(self):
         preview = self.prepare()
@@ -345,9 +349,36 @@ flowchart TD
     def test_full_draft_review_is_bound(self):
         preview = self.prepare()
         review = self.review(preview)
-        review['draft_sha256'] = record.digest('另外允许上传')
-        with self.assertRaisesRegex(ValueError, 'complete generated draft'):
+        del review['semantic_review']['actual_reply_reviewed']
+        with self.assertRaisesRegex(ValueError, 'actual_reply_reviewed'):
             record.finalize(self.root, self.summary, review)
+
+    def test_review_rejects_stale_revision_and_context(self):
+        first = self.prepare()
+        stale = self.review(first)
+        self.request.update(record_revision=first['record_revision'], introduction='补充说明。')
+        second = self.prepare()
+        with self.assertRaisesRegex(ValueError, 'changed after preview'):
+            record.finalize(self.root, self.summary, stale)
+        current = self.review(second)
+        current['semantic_review']['reviewed_context'] = {}
+        with self.assertRaisesRegex(ValueError, 'reviewed_context'):
+            record.finalize(self.root, self.summary, current)
+
+    def test_equivalent_revision_retains_coverage_but_new_goal_requires_new_review(self):
+        first = self.prepare()
+        self.request.update(record_revision=first['record_revision'],
+                            patch=dict(decisions=[dict(id='D1', value='PDF 文档')]))
+        equivalent = record.prepare(self.root, self.summary, self.request)
+        self.assertEqual('plan_transition', equivalent['kind'])
+        self.assertEqual(first['review_context'], equivalent['review_context'])
+        ref = self.next_message(equivalent, 'goal-change', '每周报告改为每月报告。', {
+            'goal': '每月报告', 'goal_revision': 'goal-change',
+        })
+        preview = record.prepare(self.root, self.summary, self.request)
+        self.assertEqual('check_coverage', preview['action'])
+        self.assertEqual(ref['source_id'], preview['coverage_scope_ref']['goal_revision'])
+        self.assertEqual(equivalent['record_revision'], record.read_revision(self.summary))
 
     def test_bound_sources_allow_meaning_preserving_paraphrase(self):
         self.request['patch']['decisions'][0]['value'] = 'PDF 格式'
@@ -370,10 +401,8 @@ flowchart TD
     def test_same_message_extraction_repair_needs_explicit_reason(self):
         self.request['patch']['decisions'][0]['value'] = 'PDF 格式'
         preview = self.prepare()
-        self.request['expected_summary_sha256'] = preview['record_sha256']
+        self.request['record_revision'] = preview['record_revision']
         self.request['patch']['decisions'][0]['value'] = 'PDF'
-        with self.assertRaisesRegex(ValueError, 'changed decision requires new source'):
-            self.prepare()
         self.request['interpretation_corrections'] = [dict(id='D1', reason='原格式答案为 PDF，去掉重复释义')]
         corrected = self.prepare()
         self.assertTrue(record.finalize(self.root, self.summary, self.review(corrected))['ok'])
@@ -383,7 +412,7 @@ flowchart TD
 
     def test_extraction_correction_cannot_change_message_or_status(self):
         preview = self.prepare()
-        self.request['expected_summary_sha256'] = preview['record_sha256']
+        self.request['record_revision'] = preview['record_revision']
         self.request['patch']['decisions'][0]['value'] = 'PDF 格式'
         self.request['interpretation_corrections'] = [dict(id='D1', reason='修正归纳')]
         self.request['turn']['id'] = '用户第6条'
@@ -391,25 +420,20 @@ flowchart TD
             self.prepare()
         self.request['turn']['id'] = '用户第5条'
         self.request['patch']['decisions'][0]['status'] = 'delegated'
-        with self.assertRaisesRegex(ValueError, 'preserve source, subject and status'):
+        with self.assertRaisesRegex(ValueError, 'preserve source, meaning revision and status'):
             self.prepare()
 
-    def test_verified_source_map_must_match_the_actual_materialized_record(self):
-        preview = self.prepare()
-        canonical = record.parse_record(self.summary.read_text())
-        sources = record.checked_sources(self.root, canonical['sources'], self.summary)
-        state = record.materialize(canonical, sources)
-        semantic = self.review(preview)['semantic_review']
-        semantic['reviewed_reply_sha256'] = preview['draft_sha256']
-        errors = record.workflow.validate_discussion_final(state, preview['draft_reply'],
-            dict(kind='plan_transition', semantic_review=semantic,
-                 choice_basis=[dict(decision_id='D1', choice='PDF')]),
-            verified_sources={'D1': {'source': '伪造的引用'}})
-        self.assertIn('generated record requires verified original sources for every item', errors)
+    def test_requirement_constraint_must_refer_to_original_material(self):
+        self.request['patch']['confirmed_requirements'] = [dict(
+            id='R1', value='只要一页', implementation='排为一页', verification='核对页数',
+            source_ref=self.ref, constraint_source_ref=dict(self.ref, end=10))]
+        with self.assertRaisesRegex(ValueError, 'source_ref does not address original material'):
+            self.prepare()
+        self.assertEqual(0, record.read_revision(self.summary))
 
     def test_second_patch_retains_untouched_record(self):
         preview = self.prepare()
-        self.request['expected_summary_sha256'] = preview['record_sha256']
+        self.request['record_revision'] = preview['record_revision']
         self.request['patch']['decisions'] = [dict(id='D2', subject='页数', value='只要一页',
             status='decided', source_ref=self.ref, implementation='限制为一页', verification='检查页数')]
         second = self.prepare()
@@ -433,12 +457,12 @@ flowchart TD
         answer = '改成 Markdown，读者待定。\n'
         (self.root / 'next.txt').write_text(answer)
         source_ref = dict(source_id='next', start=1, end=1)
-        self.request.update(expected_summary_sha256=record.digest(self.summary.read_bytes()),
+        self.request.update(record_revision=record.read_revision(self.summary),
                             readback='changes', turn=dict(id='用户第6条', **source_ref),
-                            patch=dict(decisions=[dict(id='D1', value='Markdown', source_ref=source_ref,
+                            patch=dict(decisions=[dict(id='D1', value='Markdown', source_ref=source_ref, meaning_revision='next',
                                                        implementation='输出本地 Markdown', verification='检查格式',
                                                        business_context='读者待定')]))
-        self.request['sources'].append(dict(id='next', path='next.txt', sha256=record.digest(answer)))
+        self.request['sources'].append(dict(id='next', path='next.txt'))
         preview = self.prepare()
         readback = preview['summary_readback']
         self.assertEqual(first['decision_id'], preview['decision_id'])
@@ -469,7 +493,7 @@ flowchart TD
         self.request.update(readback='changes', patch=dict(status='continue', next_action='确定周报交付格式'))
         first = self.prepare()
         self.assertEqual('full', first['readback'])
-        self.request['expected_summary_sha256'] = first['record_sha256']
+        self.request['record_revision'] = first['record_revision']
         second = self.prepare()
         self.assertEqual('changes', second['readback'])
         self.assertIn('交付 PDF 还是 Markdown？', second['summary_readback'])
@@ -477,7 +501,7 @@ flowchart TD
         self.assertNotIn('迁移时的历史记录', second['summary_readback'])
         self.assertLess(len(second['summary_readback']), len(first['summary_readback']))
 
-        self.request['expected_summary_sha256'] = second['record_sha256']
+        self.request['record_revision'] = second['record_revision']
         self.request['patch']['decisions'] = [
             dict(id='D1', status='decided', value='PDF', source_ref=self.ref,
                  implementation='输出本地 PDF', verification='打开文件核对格式')]
@@ -488,7 +512,7 @@ flowchart TD
 
     def test_source_id_cannot_be_rebound(self):
         preview = self.prepare()
-        self.request['expected_summary_sha256'] = preview['record_sha256']
+        self.request['record_revision'] = preview['record_revision']
         self.request['sources'][0]['path'] = 'legacy.json'
         with self.assertRaisesRegex(ValueError, 'cannot be rebound'):
             self.prepare()
@@ -503,7 +527,7 @@ flowchart TD
     def test_other_historical_node_cannot_be_overwritten(self):
         self.original = self.original.replace('review[', 'historical_review[')
         self.summary.write_text(self.original)
-        self.request['expected_summary_sha256'] = record.digest(self.original)
+        self.request['record_revision'] = record.read_revision(self.summary)
         self.request['patch']['decisions'].append(dict(id='historical_review', subject='另一要求',
                                                       status='pending', question='如何处理？'))
         with self.assertRaisesRegex(ValueError, 'historical graph node'):
@@ -528,8 +552,8 @@ flowchart TD
         path = self.root / (ident + '.txt')
         path.write_text(message, encoding='utf-8')
         ref = dict(source_id=ident, start=1, end=1)
-        self.request = dict(expected_summary_sha256=preview['record_sha256'],
-                            sources=[dict(id=ident, path=path.name, sha256=record.digest(path.read_bytes()))],
+        self.request = dict(record_revision=preview['record_revision'],
+                            sources=[dict(id=ident, path=path.name)],
                             turn=dict(id=ident, **ref), patch=patch)
         return ref
 
@@ -541,19 +565,20 @@ flowchart TD
         preview = self.prepare()
         self.assertEqual('D2', preview['decision_id'])
         self.assertTrue(preview['draft_reply'].endswith('周报给谁看？'))
-        self.request['expected_summary_sha256'] = preview['record_sha256']
+        self.request['record_revision'] = preview['record_revision']
         self.request['decision_id'] = 'D1'
         with self.assertRaisesRegex(ValueError, 'ready questions: D2'):
             self.prepare()
         self.request['patch']['decisions'][0]['depends_on'] = []
         self.request['patch']['next_action'] = '先讨论影响最大的事项'
+        self.request['patch']['next_action_source_ref'] = self.ref
         del self.request['decision_id']
         with self.assertRaisesRegex(ValueError, 'choose decision_id'):
             self.prepare()
         self.request['decision_id'] = 'D1'
         preview = self.prepare()
         self.assertEqual('D1', preview['decision_id'])
-        self.request['expected_summary_sha256'] = preview['record_sha256']
+        self.request['record_revision'] = preview['record_revision']
         self.request['patch'] = {}
         del self.request['decision_id']
         self.assertEqual('D1', self.prepare()['decision_id'])
@@ -580,8 +605,8 @@ flowchart TD
         original, _ = record.render(old, state, kind, target, sources)
         self.summary.write_text(original)
         with self.assertRaisesRegex(ValueError, 'prepare the existing record again'):
-            record.finalize(self.root, self.summary, dict(record_sha256=record.digest(original)))
-        self.request = dict(expected_summary_sha256=record.digest(original), turn=old['turn'], patch={})
+            record.finalize(self.root, self.summary, dict(record_revision=record.read_revision(self.summary)))
+        self.request = dict(record_revision=record.read_revision(self.summary), turn=old['turn'], patch={})
         self.assertEqual('D2', self.prepare()['decision_id'])
 
     def test_migrated_dependency_edge_tracks_the_record_and_keeps_other_paths(self):
@@ -592,14 +617,13 @@ flowchart TD
         self.state['decisions'].append(dict(id='Reader', subject='读者', status='pending', question='给谁看？'))
         legacy = json.dumps(self.state, ensure_ascii=False)
         (self.root / 'legacy.json').write_text(legacy)
-        self.request['legacy_state']['sha256'] = record.digest(legacy)
-        self.request['expected_summary_sha256'] = record.digest(self.original)
+        self.request['record_revision'] = record.read_revision(self.summary)
         self.request['patch']['decisions'] = []
         preview = self.prepare()
         displayed_graph = record.GRAPH.search(preview['summary_readback'])[1]
         self.assertIn('Reader -->|先确定读者| D1', displayed_graph)
         self.assertNotIn('Reader --> D1', displayed_graph)
-        self.request.update(expected_summary_sha256=preview['record_sha256'], decision_id='D1')
+        self.request.update(record_revision=preview['record_revision'], decision_id='D1')
         self.request['patch']['decisions'] = [dict(id='D1', depends_on=[])]
         preview = self.prepare()
         graph = record.GRAPH.search(preview['summary_readback'])[1]
@@ -631,22 +655,21 @@ flowchart TD
         preview = self.prepare()
         self.next_message(preview, 'turn6', '标题就用周报。', {})
         preview = self.prepare()
-        self.request.update(expected_summary_sha256=preview['record_sha256'],
+        self.request.update(record_revision=preview['record_revision'],
                             interpretation_corrections=[dict(id='D1', reason='修正格式归纳')])
         self.request['patch']['decisions'] = [dict(id='D1', value='PDF 格式', source_ref=self.ref)]
         with self.assertRaisesRegex(ValueError, 'inside the same actual message'):
             self.prepare()
-        self.assertEqual(preview['record_sha256'], record.digest(self.summary.read_bytes()))
+        self.assertEqual(preview['record_revision'], record.read_revision(self.summary))
 
     def test_correction_source_can_be_one_line_in_a_multiline_user_turn(self):
         message = '先看我这条补充。\nPDF。只要一页。\n标题稍后再定。'
         (self.root / 'user.txt').write_text(message)
-        self.request['sources'][0]['sha256'] = record.digest(message)
         self.request['turn']['end'] = 3
         decision = self.request['patch']['decisions'][0]
         decision['source_ref'] = dict(self.ref, start=2, end=2)
         preview = self.prepare()
-        self.request['expected_summary_sha256'] = preview['record_sha256']
+        self.request['record_revision'] = preview['record_revision']
         self.request['interpretation_corrections'] = [dict(id='D1', reason='修正格式归纳')]
         decision['value'] = 'PDF 格式'
         corrected = self.prepare()
@@ -656,7 +679,7 @@ flowchart TD
         self.original += '\n## 当前状态\n- 当前事项及未答部分 / 下一动作 / 所缺条件：待选周报格式\n'
         self.original += '\n| 编号 | 事项 | 状态 |\n|---|---|---|\n| D1 | 周报格式 | 待答 |\n'
         self.summary.write_text(self.original)
-        self.request['expected_summary_sha256'] = record.digest(self.original)
+        self.request['record_revision'] = record.read_revision(self.summary)
         preview = self.prepare()
         current, history = preview['summary_readback'].split('## 迁移时的历史记录')
         self.assertNotIn('待选周报格式', current)
@@ -664,7 +687,7 @@ flowchart TD
         self.assertIn('准备询问是否结束讨论', current)
         self.assertIn('待选周报格式', history)
         next_ref = self.next_message(preview, 'turn6', '改成 Markdown。', {})
-        self.request['patch']['decisions'] = [dict(id='D1', value='Markdown', source_ref=next_ref,
+        self.request['patch']['decisions'] = [dict(id='D1', value='Markdown', source_ref=next_ref, meaning_revision=next_ref['source_id'],
                                                   implementation='保存为 Markdown', verification='核对扩展名')]
         preview = self.prepare()
         self.assertTrue(record.finalize(self.root, self.summary, self.review(preview))['ok'])
@@ -681,9 +704,9 @@ flowchart TD
         kind, target, _ = record.saved_route(old, state)
         original, _ = record.render(old, state, kind, target, sources)
         self.summary.write_text(original)
-        old_preview = dict(preview, record_sha256=record.digest(original))
+        old_preview = dict(preview, record_revision=record.read_revision(self.summary))
         self.assertTrue(record.finalize(self.root, self.summary, self.review(old_preview))['ok'])
-        self.request = dict(expected_summary_sha256=record.digest(original), turn=old['turn'], patch={})
+        self.request = dict(record_revision=record.read_revision(self.summary), turn=old['turn'], patch={})
         upgraded = self.prepare()
         self.assertIn('## 当前讨论状态', upgraded['summary_readback'])
         self.assertEqual(old['state'], record.parse_record(self.summary.read_text())['state'])
@@ -696,7 +719,7 @@ flowchart TD
         preview = self.prepare()
         ref = self.next_message(preview, 'turn6', '改成两页，把目录单独排在第一页。', {})
         self.request['patch']['confirmed_requirements'] = [
-            dict(id='R1', value='两页', source_ref=ref, constraint_source_ref=ref,
+            dict(id='R1', value='两页', source_ref=ref, constraint_source_ref=ref, meaning_revision=ref['source_id'],
                  implementation='目录单独一页', verification='核对两页并检查目录')]
         preview = self.prepare()
         self.assertTrue(record.finalize(self.root, self.summary, self.review(preview))['ok'])
@@ -712,25 +735,25 @@ flowchart TD
         new_policy = '今后必须核对印章颜色。'
         for filename, content in [('old-msg', source), ('old-policy', policy), ('new-policy', new_policy)]:
             (self.root / filename).write_text(content)
-            self.request['sources'].append(dict(id=filename, path=filename, sha256=record.digest(content)))
+            self.request['sources'].append(dict(id=filename, path=filename))
         self.state['confirmed_requirements'] = [dict(
             id='R1', value='输出一份文件', source='用户第1条：' + source, implementation='导出为 CSV',
             verification='核对文件数', constraint_source='导出规范第1条：' + policy,
             detail_source='导出规范第1条：' + policy)]
         legacy = json.dumps(self.state, ensure_ascii=False)
         (self.root / 'legacy.json').write_text(legacy)
-        self.request['legacy_state']['sha256'] = record.digest(legacy)
         binding = dict(id='R1', source_ref=dict(self.ref, source_id='old-msg'),
                        constraint_source_ref=dict(self.ref, source_id='old-policy'))
-        for change in ({'verification': '核对印章颜色'},
-                       {'verification': '核对印章颜色', 'detail_source_ref': binding['constraint_source_ref']}):
+        for change in ({'verification': '核对印章颜色', 'meaning_revision': 'old-msg'},
+                       {'verification': '核对印章颜色', 'detail_source_ref': binding['constraint_source_ref'],
+                        'meaning_revision': 'old-policy'}):
             self.request['patch']['confirmed_requirements'] = [dict(binding, **change)]
-            with self.assertRaisesRegex(ValueError, 'R1.verification requires fresh supporting evidence'):
+            with self.assertRaisesRegex(ValueError, 'meaning_revision requires fresh supporting evidence: R1'):
                 self.prepare()
             self.assertEqual(self.original, self.summary.read_text())
         for change, expected in [({}, '核对文件数'),
                                  ({'verification': '核对印章颜色',
-                                   'detail_source_ref': dict(self.ref, source_id='new-policy')}, '核对印章颜色')]:
+                                   'detail_source_ref': dict(self.ref, source_id='new-policy'), 'meaning_revision': 'new-policy'}, '核对印章颜色')]:
             self.summary.write_text(self.original)
             self.request['patch']['confirmed_requirements'] = [dict(binding, **change)]
             preview = self.prepare()
@@ -740,20 +763,20 @@ flowchart TD
     def test_generated_verification_revisions_need_an_independent_original_reference(self):
         source = '一页 PDF。必须打开 PDF 核对页数。\n'
         (self.root / 'user.txt').write_text(source)
-        self.request['sources'][0]['sha256'] = record.digest(source)
         self.request['patch']['confirmed_requirements'] = [
             dict(id='R1', value='一页 PDF', source_ref=self.ref, constraint_source_ref=self.ref,
                  implementation='排为一页', verification='打开 PDF 核对页数')]
         preview = self.prepare()
         before = self.summary.read_bytes()
         self.next_message(preview, 'greeting', '你好。', {})
-        self.request['sources'].append(dict(id='old-alias', path='./user.txt', sha256=record.digest(source)))
+        self.request['sources'].append(dict(id='old-alias', path='./user.txt'))
         for evidence in ({}, {'detail_source_ref': self.ref},
                          {'detail_source_ref': dict(self.ref, source_id='old-alias')}):
             with self.subTest(evidence=evidence):
                 self.request['patch']['confirmed_requirements'] = [
-                    dict(id='R1', verification='只检查文件存在', **evidence)]
-                with self.assertRaisesRegex(ValueError, 'R1.verification requires fresh supporting evidence'):
+                    dict(id='R1', verification='只检查文件存在',
+                         meaning_revision=evidence.get('detail_source_ref', self.ref)['source_id'], **evidence)]
+                with self.assertRaisesRegex(ValueError, 'meaning_revision requires fresh supporting evidence: R1'):
                     self.prepare()
                 self.assertEqual(before, self.summary.read_bytes())
 
@@ -763,13 +786,13 @@ flowchart TD
         preview = self.prepare()
         self.next_message(preview, 'later', '稍后再看。', {})
         self.request['patch']['confirmed_requirements'] = [
-            dict(id='R1', verification='只检查文件存在', detail_source_ref=self.ref)]
-        with self.assertRaisesRegex(ValueError, 'R1.verification requires fresh supporting evidence'):
+            dict(id='R1', verification='只检查文件存在', detail_source_ref=self.ref, meaning_revision=self.ref['source_id'])]
+        with self.assertRaisesRegex(ValueError, 'meaning_revision requires fresh supporting evidence: R1'):
             self.prepare()
 
         ref = self.next_message(preview, 'new-check', '改成同时核对一页和页码。', {})
         self.request['patch']['confirmed_requirements'] = [
-            dict(id='R1', verification='打开 PDF 核对总页数和页码', detail_source_ref=ref)]
+            dict(id='R1', verification='打开 PDF 核对总页数和页码', detail_source_ref=ref, meaning_revision=ref['source_id'])]
         preview = self.prepare()
         self.assertTrue(record.finalize(self.root, self.summary, self.review(preview))['ok'])
         saved = record.parse_record(self.summary.read_text())
@@ -783,12 +806,12 @@ flowchart TD
 
         second = self.next_message(preview, 'second-check', '之后同时核对页数和文件大小。', {})
         self.request['patch']['confirmed_requirements'] = [
-            dict(id='R1', verification='核对页数和文件大小', detail_source_ref=second)]
+            dict(id='R1', verification='核对页数和文件大小', detail_source_ref=second, meaning_revision=second['source_id'])]
         preview = self.prepare()
         self.next_message(preview, 'another-greeting', '我回来了。', {})
         self.request['patch']['confirmed_requirements'] = [
-            dict(id='R1', verification='仅核对页码', detail_source_ref=ref)]
-        with self.assertRaisesRegex(ValueError, 'R1.verification requires fresh supporting evidence'):
+            dict(id='R1', verification='仅核对页码', detail_source_ref=ref, meaning_revision=ref['source_id'])]
+        with self.assertRaisesRegex(ValueError, 'meaning_revision cannot reuse an earlier source ID: R1'):
             self.prepare()
 
     def test_paused_discussion_resumes_only_on_a_fresh_instruction(self):
@@ -831,8 +854,8 @@ flowchart TD
             patch = (dict(status='paused', wait_reason='用户暂停', discussion_question_waiver_source_ref=ref,
                           discussion_pause_scope='discussion')
                      if pause else dict(status='continue', resume_source_ref=ref))
-            self.request = dict(expected_summary_sha256=preview['record_sha256'],
-                                sources=[dict(id=source, path='chat.txt', sha256=record.digest(transcript))],
+            self.request = dict(record_revision=preview['record_revision'],
+                                sources=[dict(id=source, path='chat.txt')],
                                 turn=dict(id=turn_id, **ref), patch=patch)
             if pause:
                 self.request['introduction'] = '已暂停。'
