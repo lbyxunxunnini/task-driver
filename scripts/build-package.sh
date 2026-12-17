@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# 从当前工作区构建完整包；只检查，不提交或发布。
+# 从工作区生成运行包，不提交或上传。
 set -euo pipefail
-ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$ROOT_DIR"
+cd "$(dirname "$0")/.."
+bash scripts/release_checks/metadata.sh
 PACKAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/task-driver-package-XXXXXX")"
 
 python3 - "$PACKAGE_DIR" <<'PY'
@@ -12,19 +12,31 @@ import subprocess
 import sys
 
 destination = Path(sys.argv[1])
-entries = ['SKILL.md', 'README.md', 'VERSION.md', '.skillhub.json',
-           'CHANGELOG.md', 'references', 'scripts', 'tests']
-tracked = subprocess.check_output(['git', 'ls-files', '-z', '--', *entries])
-files = {Path(name.decode()) for name in tracked.split(b'\0') if name}
-files.add(Path('scripts/build-package.sh'))
-for source in sorted(files):
+files = [Path(name) for name in (
+    'SKILL.md', 'VERSION.md', 'scripts/workflow_control.py', 'scripts/discussion_record.py',
+)]
+files.extend(sorted(Path('references').glob('*.md')))
+subprocess.run(['git', 'ls-files', '--error-unmatch', '--', 'README.md', *files],
+               stdout=subprocess.DEVNULL, check=True)
+for source in files:
+    if source.is_symlink() or source.name.startswith('.'):
+        sys.exit(f'Unexpected runtime file: {source}')
     target = destination / source
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(source, target)
+
+# 复用仓库使用说明，保留运行文档引用的章节及锚点。
+sections = Path('README.md').read_text(encoding='utf-8').split('\n## ')
+keep = {'30 秒选择器', '能力边界与环境适配', '使用方式', '最短完整流程', '当前版本'}
+parts = [sections[0]] + [s for s in sections[1:] if s.splitlines()[0] in keep]
+(destination / 'README.md').write_text('\n## '.join(parts).rstrip() + '\n', encoding='utf-8')
 PY
 
-cd "$PACKAGE_DIR"
-bash scripts/check-contracts.sh
+bash scripts/check-contracts.sh --package "$PACKAGE_DIR"
 python3 -B -m unittest discover -s tests/workflow-control
-bash scripts/release_checks/metadata.sh
+(
+  cd "$PACKAGE_DIR"
+  python3 -B scripts/workflow_control.py intake --json '{"goal":"整理一份可打印的报告"}'
+  python3 -B scripts/discussion_record.py --help >/dev/null
+)
 printf 'package ready: %s\n' "$PACKAGE_DIR"

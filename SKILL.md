@@ -1,8 +1,8 @@
 ---
 slug: task-driver-user-88546431
 displayName: Task Driver
-version: 1.5.0
-summary: 负责逐项讨论需求、输出含实施方案的计划、共同形成最终验收目标并创建目标执行；适配 deferred 目标工具并同步任务状态，异常先分类，只有可修复问题进入默认最多八次的修复循环。
+version: 1.5.1
+summary: 帮你把复杂任务拆成明确的步骤，逐项确认需求和验收标准，跟踪执行进度，中断后接着做，交付前核对实际结果。
 tags: [agent, workflow, task-management]
 license: MIT
 name: task-driver

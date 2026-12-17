@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # 文档结构、必需文件、版本元数据和本地链接检查。
 set -euo pipefail
+package_dir=""
+if [[ $# -gt 0 ]]; then
+  [[ $# == 2 && "$1" == --package ]] || { echo "usage: $0 [--package DIR]" >&2; exit 2; }
+  package_dir="$(cd "$2" && pwd)"
+fi
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
@@ -14,6 +19,7 @@ for file in SKILL.md README.md VERSION.md .skillhub.json CHANGELOG.md references
   require_file "$file"
 done
 require_file scripts/workflow_control.py
+require_file scripts/discussion_record.py
 require_file scripts/build-package.sh
 require_file references/workflow-control.md
 require_file tests/workflow-control/test_workflow_control.py
@@ -28,15 +34,19 @@ for name in explicit-discussion-request discussion-transition plan-with-implemen
 done
 
 # 本地路径和标题锚点是真实引用检查；只扫描维护中的文档，不改写历史报告。
-python3 - <<'PY'
+check_links() (
+cd "$1"
+python3 - "$2" <<'PY'
 import re
 import sys
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+runtime = sys.argv[1] == "package"
 docs = [Path("SKILL.md"), Path("README.md")]
 docs += sorted(Path("references").glob("*.md"))
-docs += sorted(Path("tests/dialogue-contracts").glob("*.md"))
+if not runtime:
+    docs += sorted(Path("tests/dialogue-contracts").glob("*.md"))
 
 def prose(text):
     fence = None
@@ -81,6 +91,8 @@ required_sections = {
     "references/review.md": ("审查发现的范围判断", "独立复核要求", "结论承接"),
     "references/state-recovery.md": ("单一记录与生成视图", "局部插入与恢复", "中断恢复"),
 }
+if runtime:
+    required_sections["README.md"] = ("30-秒选择器", "能力边界与环境适配", "使用方式", "最短完整流程")
 for file, sections in required_sections.items():
     path = Path(file)
     cache[path.resolve()] = anchors(path)
@@ -120,7 +132,12 @@ if markers != [version]:
 if errors:
     print("\n".join(errors), file=sys.stderr)
     sys.exit(1)
-print(f"check-contracts: local links ok ({checked})")
+print(f"check-contracts: {sys.argv[1]} local links ok ({checked})")
 PY
+)
+check_links "$ROOT_DIR" source
+if [[ -n "$package_dir" ]]; then
+  check_links "$package_dir" package
+fi
 
 printf 'check-contracts: ok (documentation structure)\n'
