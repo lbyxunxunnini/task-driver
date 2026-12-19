@@ -93,17 +93,17 @@ python3 /absolute/path/task-driver/scripts/discussion_record.py finalize --proje
 
 ### 目标确认前的查证边界
 
-明确获准先查时，先确定哪项未知会改变总体目标、交付对象或使用边界。每次读取前先核对工具实参，只读解决该问题所需的字段、行范围或少量样本，并遵守用户给的上限。指定文件已能直接定位时，只读取获准范围，定位无需列出同目录的其他文件。例如只准看表头和几个样例时，使用有限行读取或只消耗指定行数的迭代器。读取工具没有范围参数时，改用支持有界读取的工具；当前工具都无法做到时，说明缺口。禁止整份载入后只展示前几行，也禁止用计数、分组、连接、比对或汇总扫描全量来代替取样。样本无法证明全量覆盖、总数或一致性时，说明已知范围及待确认事项。即使计算全程没有写文件，批量清洗、完整汇总、制成对比表或生成用户要的正式结果，仍须等到获准执行。发现能改变目标时，同轮交代必要事实并询问总体目标。
+明确获准先查时，先确定哪项未知会改变总体目标、交付对象或使用边界。每次读取前先核对工具实参，只读解决该问题所需的字段、行范围或少量样本，并遵守用户给的上限。指定文件已能直接定位时，只读取获准范围，定位无需列出同目录的其他文件。例如只准看表头和几个样例时，使用有限行读取或只消耗指定行数的迭代器。读取工具没有范围参数时，改用支持有界读取的工具；当前工具都无法做到时，说明缺口。禁止整份载入后只展示前几行，也禁止用计数、分组、连接、比对或汇总扫描全量来代替取样。样本无法证明全量覆盖、总数或一致性时，说明已知范围及待确认事项。即使计算全程没有写文件，批量清洗、完整汇总、制成对比表或生成用户要的正式结果，仍须等到获准执行。用户要求查后确认目标时，即使查到的只是对象或范围，也要同轮从查证结果接回要达成的结果。仅能确定对象时用 `{}` 问用途。用户只要事实调查时保留其终点。
 
 ### 新任务开场 intake
 
-主控收到新任务时先调用 `python3 /absolute/path/task-driver/scripts/workflow_control.py intake --state -`，从标准输入传入开场信息。此时还没有阶段状态。`goal` 填用户可见的总体目标，用一两句话说明要做什么和期望结果，带上会改变整体方向的范围边界。提交前从用户视角核对 `goal` 的整体结果与范围边界。把若干具体操作合并成用户需要的能力，具体需求留在原对话及确认后建立的任务树。返回目标确认问句只表示进入确认动作。主控仍须核对 `goal` 是否概括了总体结果，以及是否保留用户已确认的交付边界。已有部分明确答复时，沿用已明确的内容，只问会改变总体目标的变化。工具返回 `confirm_understanding` 时，可以交付获准的只读查证结果，再发出目标确认问题并等待，正文不使用讨论阶段标题。
+主控收到新任务时先调用 `python3 /absolute/path/task-driver/scripts/workflow_control.py intake --state -`，从标准输入传入开场信息。此时还没有阶段状态。先按[主控](../SKILL.md#接到任务后的第一步)推演最终用途和本次交付。工具只提供问句参考，按证据调整语气和问题。能提出最可能的本次结果就将候选填入 `goal`，用户尚未认可前不得写作已定事实。仅知材料或动作、交付分界未明时用 `{}`，将 `ask_goal` 具体化为对用途或这一个分歧的提问，不重问已知信息。选择题的含混肯定不能确认任一选项。`goal` 填用户可见的总体目标，用一两句话说明要做什么和期望结果，带上会改变整体方向的范围边界。提交前从用户视角核对 `goal` 的整体结果与范围边界。把若干具体操作合并成用户需要的能力，具体需求留在原对话及确认后建立的任务树。返回目标确认问句只表示进入确认动作。主控仍须核对 `goal` 是否概括了总体结果，以及是否保留用户已确认的交付边界。已有部分明确答复时，沿用已明确的内容，只问会改变总体目标的变化。工具返回 `confirm_understanding` 时，可以交付获准的只读查证结果，再发出目标确认问题并等待，正文不使用讨论阶段标题。
 
-`confirmation_source.question` 填实际发出的目标确认问句，可以自然表述。`confirmation_source.answer` 填实际回应全文。核对消息顺序、对象和确认范围，只有用户明确认可这份总体目标时才在同一对象填 `confirmed_goal`，值为本轮 `goal`。未认可时省略该字段，继续确认。只允许查证、补充或暂缓时保持等待。明确认可目标、暂缓确认方案时，只承接目标认可。恢复旧任务时依据原有问答核实有效确认。
+`confirmation_source.question` 填实际发出的目标确认问句，可以自然表述。只有澄清用途的问答或等待声明时，用新理解单独提交 `goal`，实际提出确认问题并等待。禁止把工具建议而未发出的问句写成已问。`confirmation_source.answer` 填实际回应全文。核对消息顺序、对象和确认范围，只有用户明确认可这份总体目标时才在同一对象填 `confirmed_goal`，值为本轮 `goal`。未认可时省略该字段，继续确认。只允许查证、补充或暂缓时保持等待。明确认可目标、暂缓确认方案时，只承接目标认可。恢复旧任务时依据原有问答核实有效确认。
 
 | 实际已知的信息 | 输入示例 | 主控下一动作 |
 | --- | --- | --- |
-| 尚未说明目标 | `{}` | 按 `ask_goal` 询问用户希望达成的结果 |
+| 没有目标或交付分界待澄清 | `{}` | 按 `ask_goal` 询问用户希望达成的结果 |
 | 已说明目标，尚待确认理解 | `{"goal":"每周导出一份可打印的报告"}` | 按 `confirm_understanding` 复述首次理解，请用户确认。确认后的补充与修订按主控入口仅核对受影响部分 |
 | 补充或要求先查，目标仍待确认 | `{"goal":"每周导出一份可打印的报告"}` | 继续 `confirm_understanding`，只查获准的事实和核对本轮范围。无 `state` 或 `task_tree`。 |
 | 用户已确认这份理解 | `{"goal":"每周导出一份可打印的报告","confirmation_source":{"question":"我理解你的目标是「每周导出一份可打印的报告」，对吗？","answer":"这就是我要的结果。","confirmed_goal":"每周导出一份可打印的报告"}}` | `initialize_record` 返回 `state` 和 `task_tree`。同一轮先保存或接续唯一任务树并核对读回，再分析及提问。 |
@@ -191,7 +191,7 @@ python3 /absolute/path/task-driver/scripts/workflow_control.py next \
 
 跨执行、验证、审查阶段也必须按同一顺序推进，禁止从 pending 直接跳到 done。全部步骤为 `done` 时，`next` 返回 `steps_complete`。主控必须进入验证与审查，禁止继续用 `next_action` 做未列入计划的新业务动作。
 
-业务执行入口须有 `analysis_complete`、`analysis_evidence`、`discussion_closed`、`discussion_closure_source`、`execution_scope`、`execution_begun` 和 `execution_receipt`。执行范围记录 `allowed_paths`、`step_actions`、授权来源 `source` 与 `subagent_policy`。新范围的 `allowed_actions` 使用获准步骤 ID，`step_actions` 以步骤 ID 为键。脚本检查 ID 关联；映射中的动作说明可自然表述，由主控核对其含义和权限。旧 `execution_scope` 缺 `step_actions` 时，主控对照原授权语义核对 `allowed_actions`，通过后在范围内填 `actions_reviewed:true`。策略记录执行分派 `execution: as_needed | disabled`、独立复核 `review: enabled | disabled` 和适用的 `restriction`。App、H5 的执行分派保持 `disabled`。仅改变独立复核时更新 `gates.subagents`，沿用有效业务授权。执行范围实质变更必须使用新的 `execution_scope.source`，含分派权限的实质变化。
+业务执行入口须有 `analysis_complete`、`analysis_evidence`、`discussion_closed`、`discussion_closure_source`、`execution_scope`、`execution_begun` 和 `execution_receipt`。执行范围记录 `allowed_paths`、`step_actions`、授权来源 `source` 与 `subagent_policy`。新范围的 `allowed_actions` 使用获准步骤 ID，`step_actions` 以步骤 ID 为键。脚本检查 ID 关联；映射中的动作说明可自然表述，由主控核对其含义和权限。旧 `execution_scope` 缺 `step_actions` 时，主控对照原授权语义核对 `allowed_actions`，通过后在范围内填 `actions_reviewed:true`。策略记录执行分派 `execution: as_needed | disabled`、独立复核 `review: enabled | disabled` 和适用的 `restriction`。App、H5 的执行分派保持 `disabled`。独审范围受限时，在 `subagent_policy` 记录真实 `restriction`。仅授权代码审查时填 `code_only_source` 对应 `gates.subagents`。只准复核部分验收条件时用 `review_conditions` 映射目标 ID 到获准条件 ID 列表，只列获准项。两种限定互斥，均由开工回执绑定限制原文、范围和选择来源。不得从一般只读要求推断用户禁止证据核对。仅改变独立复核时更新 `gates.subagents`，沿用有效业务授权。执行范围实质变更必须使用新的 `execution_scope.source`，含分派权限的实质变化。
 
 步骤增删、重排或动作含义变化时，记录 `plan_revision_source`。要求、决定、计划步骤或验收目标的含义变化时，在对应行的 `meaning_revision` 填新来源 ID。任务目标实质变更时更新状态的 `goal_revision` 为新来源 ID。等义表述沿用原版本、有效复核、进度和授权。执行开始后改变范围或跟踪方式时还须记录 `execution_reset_source`，将 `execution_begun` 恢复为 `false` 并按本节重新运行 `begin`。
 
@@ -206,6 +206,8 @@ python3 /absolute/path/task-driver/scripts/workflow_control.py next \
 变更计划、要求或目标并沿用部分确认时，从首次登记变更（含等待状态）起在 `impact_review.retained` 列出继续有效的 gates 键名，在 `impact_review.reason` 说明实际影响和保留依据。不能沿用已受影响的确认。更改执行范围时，即使原编号步骤不变，也必须先在修订计划中展示范围变更，再取得针对新范围的执行确认。展示和授权分别引用新事件。不能拿此前的内容确认、旧展示或旧开工消息续签，给旧编号换注释也不行。仅更换目标跟踪载体，且计划、目标和执行范围均未变化时，续接可以复用更换前已取得的有效执行确认。
 
 `execution_receipt` 是实际 `begin` 返回的结构化引用，只保存 ID、版本引用、授权来源、权限及跟踪引用等结构字段。首次或重新开工成功后，下一次 `next` 的 `previous` 使用本次 `begin --emit-state` 返回的 `state`（尚未登记回执）。在它的副本中填入 `execution_begun:true` 与新回执作为当前状态。计划、目标、权限、确认或跟踪方式实质变化时，按实际前态重新运行 `begin`。旧版回执须依据原 `begin`、原确认与实际宿主来源补录后恢复，同一授权仍有效时沿用。证据不足时按既有执行入口补齐，禁止凭旧回执外观补造授权或进度。
+
+旧任务开工回执已为对象、当时选项确实限制独审却未建立范围索引时，先从原始选项和实际选择恢复上述 `subagent_policy` 限制。用下述 `recover-receipt` 入口保留原回执，`recovery` 除原有字段还需 `original_option_source`（实际旧选项来源）和 `selection_source`（原 `gates.subagents`）。在原执行中状态补录，使用返回状态继续，保留 `review_scope_recovery` 和原始依据。只能补录当时已有的限制，禁止据新报告倒推，禁止覆盖已绑定的限制或修改其他授权。原授权无此限制时必须按原范围复核。
 
 旧版字符串回执恢复使用 `workflow_control.py recover-receipt --state -`。顶层只有 `state` 和 `recovery`，宿主复核属于 `state.host_review`。传 `{"state":旧执行状态,"recovery":{"task_id":"原任务 ID","begin_source":"原开工回执位置","grant_and_progress_verified":true}}`。先回查原开工记录、当前授权范围、已做步骤和对应产物，补录原答复、动作核对及宿主读回。仅确认授权和进度仍适用时才填 true。保留原始记录，用返回的 `state` 接续原位置，暂停、等待、失败仍按原状态处理。变更范围须另走变更流程。缺少原开工证据时不得自行补发。
 
@@ -348,6 +350,19 @@ python3 scripts/workflow_control.py record-check --project "$project" --summary 
 原任务明确暂停时，处理临时事项前必须确认用户另行要求该事项且未暂停全部工作，再填写 `allow_while_paused:true` 和实际用户消息 `allow_while_paused_source`。接回后原任务必须保持暂停。临时事项被用户暂停后恢复时必须提供 `resume_source`。原状态存在结构或执行门槛错误时，必须在恢复原任务前处理 `original_state_errors`。独立且获准的临时请求可继续。恢复时无需传两份完整状态，已有 `previous` 时仍可用于原有跨轮检查。脚本只读并返回结果。记录和授权必须取自实际来源。
 
 操作正在运行或结果未知时，可用 `operations` 保存其 `id`、实际 `reference`、`status`、`side_effect` 和 `blocks_next`。`blocks_next` 和 `blocks_completion` 必须分别对应实际下一动作和最终完成的依赖。`side_effect` 用于判断结果未知时能否安全重试。同一操作必须沿用原标识及引用。`check_operation` 仅核实原操作，在查询权限内可进行，即使后续执行许可缺失。必须处理已有结构错误，查明后继续或重试仍必须有有效授权。`blocks_next:true` 的操作已失败时，脚本先返回 `handle_operation_failure`。禁止用等待状态遮蔽失败。
+
+### 复核覆盖记录
+
+在[结论承接](review.md#结论承接)指定的实际复核操作上登记 `review_checks`。授权内每个目标的每个必要条件独立一行，单条件未拆编号时用目标 ID 作条件 ID。只登记报告实际覆盖的部分。独审受限时不得向代理发送范围外证据，明示未独审部分。主控仍须核对全部条件。示例为一项已核实的条件：
+
+```json
+{"goal_id":"G1","condition_id":"C1","sources":["运行记录第 6 行"],"result":"pass"}
+```
+
+- `sources` 是当前 `goals.evidence_map` 中该条件所有有效证据的准确来源，须定位到具体运行或观察，替换证据时更换来源。共用证据可以跨条件引用。逐项结论为 `pass`、`failed` 或 `incomplete`。缺失、错配、重复、旧证据或未解决项不得正常完成。脚本只核对关联，模型必须实际查阅证据并判断。报告与已记录的检查不可覆盖。
+- 定向复审时，当前操作只填本轮检查。沿用的条件在 `independent_review_evidence.reused_checks` 逐项填 `operation_id`、`goal_id`、`condition_id` 和 `basis`，引用原报告已通过的那一项并说明对当前版本仍有效的依据。原报告有其他缺口不抹去已核实项。除下述预审后的实际事件，新增或变化的证据必须独立复核。
+- 仅当内容已预审通过、还差后续用户验收或交付时，该行的 `pass` 只指内容，另记 `preview_source` 和该条件待补的事件类型 `pending:user` 或 `pending:delivery`。`sources` 保留全部已审来源，包括已取得的用户反馈。没有其他已审来源时可为空。同一反馈可包含多条观察。同一条件后续收到多条不同反馈时，逐条在对应的 `goals.evidence_map` 证据记录中以 `after_review` 指向实际预审操作 ID。必须核对原始时间顺序，不得把早已取得的反馈改记为后到。定向复审中该行可在同版、待补事件已取得后复用。主控核对后续同版用户反馈或实际送达凭据并记入证据，不能声称该事件经过独审。未到、失败或产物变化仍走原缺口处理。
+- 仅当用户或原选项确实将复审限为代码时，保留 `subagent_policy.restriction` 的实际限制，复审操作以 `code_only_source` 引用对应 `gates.subagents`，不填逐项复审。旧记录回查当时选项、授权与原报告，缺字段不代表仅审代码。旧报告确有结论而缺少结构化索引时，仅允许从原报告一次补录实际覆盖，登记 `coverage_recovery_source` 指向同一操作的 `evidence`。禁止覆盖原记录，凭空补结论或用此路径改变新任务权限。报告不能自行声明授权例外。主控的全部验收证据仍为必需。关闭、受限、强制复核及不可用接管继续遵守[原授权](../SKILL.md#展示与确认策略)和[审查要求](review.md#独立复核要求)。
 
 ### 操作结果与依赖
 

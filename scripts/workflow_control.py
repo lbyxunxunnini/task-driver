@@ -449,6 +449,124 @@ def validate_goal_scope(goals, require_completion_evidence=False, allow_empty_in
     return errors
 
 
+def review_subset_errors(policy, goals):
+    subset = policy.get('review_conditions')
+    if not isinstance(subset, dict) or not subset or 'code_only_source' in policy:
+        return ['review_conditions must select a nonempty subset of current conditions']
+    included = goals.get('included') if isinstance(goals, dict) else None
+    if not isinstance(included, list):
+        return ['review_conditions requires current goals']
+    available = {g['id']: evidence_goal(goals, g) for g in included
+                 if isinstance(g, dict) and nonempty_text(g.get('id'))}
+    for ident, ids in subset.items():
+        conditions = available.get(ident, {}).get('conditions', {ident: None})
+        if (ident not in available or not isinstance(conditions, dict)
+                or not valid_ids(ids) or not set(ids) <= conditions.keys()):
+            return ['review_conditions must reference current goal and condition IDs']
+    return []
+
+
+def preview_sources_match(row, records, operation_id, delivery):
+    """Only the actual later event can supplement the immutable preview."""
+    sources = row.get('sources')
+    if (sources != [] and not valid_ids(sources)) or not nonempty_text(row.get('preview_source')):
+        return False
+    seen = set(sources)
+    later = [r for r in records if r['source'] not in seen]
+    if not later or not seen <= {r['source'] for r in records}:
+        return False
+    # Several observations may come from a single message. Distinct later messages
+    # need explicit provenance so an earlier reviewed source cannot simply disappear.
+    multiple = len({r['source'] for r in later}) > 1
+    if any((multiple or 'after_review' in r) and r.get('after_review') != operation_id for r in later):
+        return False
+    if row['pending'] == 'user':
+        return all(r['kind'] == 'user' for r in later)
+    return (row['pending'] == 'delivery' and isinstance(delivery, dict)
+            and all(r['source'] == delivery.get('source') for r in later))
+
+
+def review_coverage_errors(state, review, operation):
+    """Link independent observations to the current evidence. Meaning is checked at source."""
+    gates = state.get('gates')
+    scope = state.get('execution_scope')
+    policy = scope.get('subagent_policy') if isinstance(scope, dict) else None
+    policy = policy if isinstance(policy, dict) else {}
+    if 'code_only_source' in operation or 'code_only_source' in policy:
+        source = operation.get('code_only_source')
+        if (not nonempty_text(source) or not isinstance(gates, dict) or source != gates.get('subagents')
+                or policy.get('code_only_source') != source or not nonempty_text(policy.get('restriction'))
+                or 'review_checks' in operation or 'reused_checks' in review):
+            return ['code-only review requires the original restricted authorization']
+        return []
+
+    checks = operation.get('review_checks')
+    reused = review.get('reused_checks', [])
+    if not isinstance(checks, list) or not isinstance(reused, list):
+        return ['record review_checks on the review operation and list any reused_checks']
+    # A targeted follow-up can retain individual passes from an otherwise incomplete report.
+    operations = operations_by_id(state)
+    rows = [(operation['id'], row) for row in checks]
+    for link in reused:
+        if not isinstance(link, dict) or not all(nonempty_text(link.get(k)) for k in (
+                'operation_id', 'goal_id', 'condition_id', 'basis')):
+            return ['reused_checks requires a previous operation, goal, condition and basis']
+        prior = operations.get(link['operation_id'])
+        if (not prior or prior is operation or prior.get('status') != 'succeeded'
+                or 'code_only_source' in prior
+                or prior.get('review_result') not in ('pass', 'failed', 'incomplete')
+                or not all(nonempty_text(prior.get(k)) for k in ('reviewer', 'product', 'evidence'))
+                or prior['reviewer'] == 'main' or not isinstance(prior.get('review_checks'), list)):
+            return ['reused_checks requires an independent review report']
+        matches = [row for row in prior['review_checks'] if isinstance(row, dict)
+                   and row.get('goal_id') == link['goal_id'] and row.get('condition_id') == link['condition_id']]
+        if len(matches) != 1 or ('pending' in matches[0] and prior['product'] != review['product']):
+            return ['reused_checks requires one resolved condition in the original report']
+        rows.append((prior['id'], matches[0]))
+
+    goals = state.get('goals')
+    if (not isinstance(goals, dict) or not isinstance(goals.get('included'), list)
+            or not isinstance(goals.get('evidence_map'), dict)):
+        return ['independent review requires current goals and evidence']
+    expected = {}
+    subset = policy.get('review_conditions')
+    if 'review_conditions' in policy:
+        errors = review_subset_errors(policy, goals)
+        if errors:
+            return errors
+    for item in goals['included']:
+        if not isinstance(item, dict) or not nonempty_text(item.get('id')):
+            return ['independent review requires valid goal IDs']
+        ident = item['id']
+        goal = evidence_goal(goals, item)
+        records = goals['evidence_map'].get(ident)
+        if not has_goal_evidence(records, goal, state.get('current_product')):
+            return ['independent review requires verified goal evidence: ' + ident]
+        for condition in goal.get('conditions', {ident: None}):
+            if subset is not None and condition not in subset.get(ident, []):
+                continue
+            expected[ident, condition] = [r for r in records if condition in r.get('condition_ids', [ident])]
+
+    delivery = state.get('completion_evidence')
+    for operation_id, row in rows:
+        if not isinstance(row, dict) or not all(nonempty_text(row.get(k)) for k in ('goal_id', 'condition_id')):
+            return ['review_checks requires goal_id and condition_id']
+        key = row['goal_id'], row['condition_id']
+        records = expected.pop(key, None)
+        if not records or row.get('result') != 'pass':
+            return ['unknown, duplicate or unresolved review condition: ' + '/'.join(key)]
+        sources = row.get('sources')
+        if 'pending' in row:
+            if not preview_sources_match(row, records, operation_id, delivery):
+                return ['pre-review must preserve reviewed sources and link later evidence: ' + '/'.join(key)]
+            continue
+        if not valid_ids(sources) or set(sources) != {r['source'] for r in records}:
+            return ['review evidence sources do not match: ' + '/'.join(key)]
+    if expected:
+        return ['missing independent review: ' + ', '.join('/'.join(key) for key in expected)]
+    return []
+
+
 def completion_review_errors(s):
     scope = s.get('execution_scope')
     scope = scope if isinstance(scope, dict) else {}
@@ -481,7 +599,7 @@ def completion_review_errors(s):
                 or operation.get('reviewer') != review['reviewer']
                 or operation.get('review_result') != 'pass'):
             return ['independent review must match the completed operation and product']
-        return []
+        return review_coverage_errors(s, review, operation)
     if (not required and enabled and review.get('result') == 'main_fallback_pass'
             and review['reviewer'] == 'main' and nonempty_text(review.get('unavailable_source'))):
         return []
@@ -875,6 +993,15 @@ def validate_execution_entry(s):
             elif ('restriction' in policy and
                   (not isinstance(policy['restriction'], str) or not policy['restriction'].strip())):
                 errors.append('execution_scope.subagent_policy.restriction must be nonempty text')
+            elif 'code_only_source' in policy and (
+                    policy['review'] != 'enabled' or not nonempty_text(policy.get('restriction'))
+                    or not nonempty_text(policy['code_only_source']) or not isinstance(s.get('gates'), dict)
+                    or policy['code_only_source'] != s['gates'].get('subagents')):
+                errors.append('code-only policy must reference the restricted independent review choice')
+            if isinstance(policy, dict) and 'review_conditions' in policy:
+                if policy.get('review') != 'enabled' or not nonempty_text(policy.get('restriction')):
+                    errors.append('limited review requires an enabled policy and its restriction')
+                errors.extend(review_subset_errors(policy, s.get('goals')))
         required_review = scope.get('independent_review_required_source')
         if 'independent_review_required_source' in scope and (
                 not isinstance(required_review, str) or not required_review.strip()):
@@ -912,12 +1039,17 @@ def scope_refs(scope):
     if not isinstance(scope, dict):
         return {}
     policy = scope.get('subagent_policy')
+    policy = policy if isinstance(policy, dict) else {}
+    modes = {k: policy.get(k) for k in ('execution', 'review')} if policy else {}
+    if 'code_only_source' in policy or 'review_conditions' in policy:
+        modes.update({k: deepcopy(policy[k]) for k in ('code_only_source', 'review_conditions', 'restriction')
+                      if k in policy})
     paths = scope.get('allowed_paths')
     return {
         'allowed_paths': sorted(p for p in paths if isinstance(p, str)) if isinstance(paths, list) else [],
         'source': scope.get('source'),
         'independent_review_required_source': scope.get('independent_review_required_source'),
-        'subagent_policy': {k: policy.get(k) for k in ('execution', 'review')} if isinstance(policy, dict) else {},
+        'subagent_policy': modes,
     }
 
 
@@ -1457,8 +1589,15 @@ def validate_operation_transition(previous, current, confirmed_scope_change):
     for ident, old in operations_by_id(previous).items():
         if old.get('status') == 'succeeded' and 'review_result' in old:
             observed = current_operations.get(ident)
+            fixed = ('reference', 'status', 'evidence', 'product', 'reviewer', 'review_result')
+            coverage = ('review_checks', 'code_only_source', 'coverage_recovery_source')
+            # Legacy reports may be indexed once from their original source, never rewritten.
+            recovering = (observed and not any(k in old for k in coverage)
+                          and nonempty_text(old.get('evidence'))
+                          and observed.get('coverage_recovery_source') == old['evidence']
+                          and ('review_checks' in observed) != ('code_only_source' in observed))
             if not observed or any(observed.get(k) != old.get(k) for k in (
-                    'reference', 'status', 'evidence', 'product', 'reviewer', 'review_result')):
+                    fixed if recovering else fixed + coverage)):
                 errors.append('retain the recorded review result: ' + ident)
         pending = old.get('status') in ('running', 'unknown')
         blocking = old.get('blocks_next') or old.get('blocks_completion', True)
@@ -1990,10 +2129,11 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
                     not fresh_message(new_scope.get('source'), old_scope.get('source'))):
                 errors.append('changed execution_scope requires a new source')
             if isinstance(old_policy, dict) and isinstance(new_policy, dict):
-                if any(old_policy.get(key) != new_policy.get(key) for key in ('execution', 'restriction')):
+                if old_policy.get('execution') != new_policy.get('execution'):
                     if not fresh_message(new_scope.get('source'), old_scope.get('source')):
                         errors.append('changed execution delegation requires a new execution scope source')
-                if old_policy.get('review') != new_policy.get('review'):
+                if any(old_policy.get(key) != new_policy.get(key) for key in (
+                        'review', 'code_only_source', 'review_conditions', 'restriction')):
                     old_gates, new_gates = previous.get('gates'), current.get('gates')
                     old_review_source = old_gates.get('subagents') if isinstance(old_gates, dict) else None
                     new_review_source = new_gates.get('subagents') if isinstance(new_gates, dict) else None
@@ -2614,12 +2754,28 @@ def route(s, *, historical_view=False):
 def recover_receipt(state, recovery):
     """Reindex a documented earlier start without advancing any step or authorizing a change."""
     if (not isinstance(state, dict) or state.get('execution_begun') is not True
-            or not nonempty_text(state.get('execution_receipt'))
             or state.get('phase') not in ('execution', 'verification', 'review')
             or not isinstance(recovery, dict) or not nonempty_text(recovery.get('begin_source'))
             or recovery.get('task_id') != state.get('task_id')
             or recovery.get('grant_and_progress_verified') is not True):
         return {'ok': False, 'errors': ['recover the original start, authorization and progress from records']}
+    receipt = state.get('execution_receipt')
+    if isinstance(receipt, dict):
+        # Index a documented restriction from a pre-index grant. No other grant field may change.
+        original = execution_receipt(state)
+        modes = original['execution_scope'].get('subagent_policy', {})
+        if (not nonempty_text(recovery.get('original_option_source'))
+                or not nonempty_text(recovery.get('selection_source'))
+                or recovery['selection_source'] != original['gates'].get('subagents')
+                or not ('review_conditions' in modes or 'code_only_source' in modes)):
+            return {'ok': False, 'errors': ['recover the original restricted review option and selection']}
+        for name in ('review_conditions', 'code_only_source', 'restriction'):
+            modes.pop(name, None)
+        if original != receipt:
+            return {'ok': False, 'errors': ['cannot change the existing execution grant during recovery']}
+        state = dict(state, review_scope_recovery=deepcopy(recovery))
+    elif not nonempty_text(receipt):
+        return {'ok': False, 'errors': ['missing original start receipt']}
     restored = dict(state, execution_receipt=execution_receipt(state))
     errors = validate(restored)
     if not errors:
@@ -3565,9 +3721,14 @@ def intake(payload):
     if 'goal' not in payload:
         if 'confirmation_source' in payload:
             raise ValueError('intake confirmation requires the goal it confirms')
-        return {'action': 'ask_goal', 'question': '你想完成什么，做到什么程度算成功？'}
+        return {'action': 'ask_goal', 'question': '你希望用这个结果解决什么问题？',
+                'instruction': '没有任务信息时只问想解决什么。已有线索时只问用途或本次交付分界，禁止预设产物。'
+                               '取得答案后用新理解提交 goal 并实际询问是否准确。澄清问答或等待声明不能替代整体目标确认。'}
     waiting = {'action': 'confirm_understanding', 'question': goal_confirmation_question(payload['goal']),
-               'instruction': '仍处于目标确认。用一两句话确认用户想做什么、希望得到什么结果，细节留到后续。'
+               'instruction': '仍处于目标确认。先推想用户做完眼前动作还要拿结果做什么，区分输入、最终用途与这次交付。'
+                              '结果明确就沿用，有依据的推断用假设语气请用户验证，交付分界未明只问分歧。'
+                              '先查再确认时，若答对只能确认前置事实而非本次结果，改问用途。仅求查明事实时保留原范围。'
+                              '用一两句话确认用户想做什么、希望得到什么结果，细节留到后续。'
                               '发送前对照用户原话和已经认可的目标，保留会改变交付的范围、环境、保存位置及权限限制。'
                               '遗漏这类边界时先修正总体目标，再取得对应的新确认问句。'
                               '结合实际问答判断总体目标是否获认可，禁止按词语识别答复。整条开场只交代影响方向的查证发现或材料边界和当前目标确认问题，问句前也不罗列材料细节，'

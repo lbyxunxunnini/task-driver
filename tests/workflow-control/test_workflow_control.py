@@ -381,13 +381,214 @@ class AssuranceTests(unittest.TestCase):
         self.assertEqual('repair_state', controller.route(s)['action'])
         s['operations'] = [dict(id='rev', reference='工具', status='succeeded', evidence='报告',
                                 side_effect=False, blocks_next=True, reviewer='独立审查者',
-                                product='构建1', review_result='pass')]
+                                product='构建1', review_result='pass',
+                                review_checks=[dict(goal_id='G1', condition_id='G1',
+                                                    sources=['测试工具原始输出'], result='pass')])]
         self.assertEqual('complete', controller.route(s)['action'])
         old = copy.deepcopy(s)
         s['independent_review_evidence']['source'] = '旧版失败报告'
         self.assertEqual('repair_state', controller.route(s)['action'])
         s['operations'][0]['evidence'] = '旧版失败报告'
         self.assertIn('retain the recorded review result: rev', controller.validate_transition(old, s))
+
+    def reviewed(self):
+        s = self.completed()
+        s['gates']['subagents'] = '确认独立审查'
+        s['execution_scope']['subagent_policy']['review'] = 'enabled'
+        authorization_fixture(s)
+        g = s['goals']
+        g['included'][0]['conditions'] = {'A': '能打开', 'B': '可保存'}
+        g['evidence_map']['G1'] = [dict(observed_evidence(k), condition_ids=[k]) for k in ('A', 'B')]
+        s['goal_scope_baseline']['included'] = copy.deepcopy(g['included'])
+        refresh_execution(s)
+        s['independent_review_evidence'] = dict(operation_id='rev', reviewer='审查员', product='构建1',
+                                                source='原报告', coverage='打开和保存', open_issues=[], result='pass')
+        s['operations'] = [dict(id='rev', reference='调用', status='succeeded', evidence='原报告',
+                                side_effect=False, blocks_next=True, reviewer='审查员', product='构建1',
+                                review_result='pass', review_checks=[
+                                    dict(goal_id='G1', condition_id=k, sources=[k], result='pass')
+                                    for k in ('A', 'B')])]
+        return s
+
+    def test_review_each_condition_and_source(self):
+        s = self.reviewed()
+        self.assertEqual('complete', controller.route(s)['action'])
+        op = s['operations'][0]
+        first, second = op.pop('review_checks')
+        self.assertEqual('repair_state', controller.route(s)['action'])
+        for rows in ([], [first], [first, first], [first, second, second],
+                     [first, dict(second, goal_id='G2')], [first, dict(second, condition_id='C')],
+                     [first, dict(second, sources=['A'])], [first, dict(second, sources=['B','B'])],
+                     [first, dict(second, result='incomplete')], [first, dict(second, result='failed')]):
+            with self.subTest(rows=rows):
+                op['review_checks'] = rows
+                self.assertEqual('repair_state', controller.route(s)['action'])
+        op['review_checks'] = [first, second]
+        old = copy.deepcopy(s)
+        s['goals']['evidence_map']['G1'][1]['source'] = '补证'
+        self.assertEqual('repair_state', controller.route(s)['action'])
+        second['sources'] = ['补证']
+        self.assertIn('retain the recorded review result: rev', controller.validate_transition(old, s))
+
+    def test_targeted_review_reuses_only_resolved_checks(self):
+        s = self.reviewed()
+        op = s['operations'][0]
+        first, second = op['review_checks']
+        s['operations'].append(dict(op, id='original', reference='第一轮调用', review_result='incomplete', evidence='第一轮',
+                                    review_checks=[first, dict(second, result='incomplete')]))
+        op['review_checks'] = [second]
+        link = dict(operation_id='original', goal_id='G1', condition_id='A', basis='同版仅补保存证据')
+        s['independent_review_evidence']['reused_checks'] = [link]
+        self.assertEqual('complete', controller.route(s)['action'])
+        for change in (dict(basis=''), dict(operation_id='rev'), dict(operation_id='missing')):
+            s['independent_review_evidence']['reused_checks'] = [dict(link, **change)]
+            self.assertEqual('repair_state', controller.route(s)['action'])
+        op['review_checks'] = [first]
+        s['independent_review_evidence']['reused_checks'] = [dict(link, condition_id='B')]
+        self.assertEqual('repair_state', controller.route(s)['action'])
+
+    def test_content_preview_needs_actual_deferred_event(self):
+        for event in ('user', 'delivery'):
+            s = self.reviewed()
+            check = s['operations'][0]['review_checks'][1]
+            check.update(sources=[], pending=event, preview_source='已审待交付内容')
+            self.assertEqual('repair_state', controller.route(s)['action'])
+            record = s['goals']['evidence_map']['G1'][1]
+            if event == 'user':
+                record.update(kind='user', source='当前用户回复')
+            else:
+                record.update(source=s['completion_evidence']['source'])
+            self.assertEqual('complete', controller.route(s)['action'])
+            record['product'] = '旧版'
+            self.assertEqual('repair_state', controller.route(s)['action'])
+
+    def test_explicit_code_only_preserves_main_evidence_requirement(self):
+        s = self.reviewed()
+        op = s['operations'][0]
+        del op['review_checks']
+        op['code_only_source'] = s['gates']['subagents']
+        self.assertEqual('repair_state', controller.route(s)['action'])
+        policy = s['execution_scope']['subagent_policy']
+        policy['restriction'] = '只读'
+        self.assertEqual('repair_state', controller.route(s)['action'])
+        policy.update(restriction='原选项仅审代码', code_only_source=s['gates']['subagents'])
+        self.assertEqual('repair_state', controller.route(s)['action'])
+        refresh_execution(s)
+        self.assertEqual('complete', controller.route(s)['action'])
+        s['goals']['evidence_map']['G1'].pop()
+        self.assertEqual('repair_state', controller.route(s)['action'])
+
+    def test_review_report_cannot_restrict_its_own_authorization(self):
+        s = self.reviewed()
+        op = s['operations'][0]
+        op.pop('review_checks')
+        op.update(code_only_source=s['gates']['subagents'], original_option_source='未关联选项',
+                  coverage_recovery_source=op['evidence'])
+        self.assertEqual('repair_state', controller.route(s)['action'])
+        policy = s['execution_scope']['subagent_policy']
+        policy.update(code_only_source=s['gates']['subagents'], restriction='仅审代码')
+        refresh_execution(s)
+        self.assertEqual('complete', controller.route(s)['action'])
+        policy['restriction'] = '只审证据'
+        self.assertEqual('repair_state', controller.route(s)['action'])
+
+    def test_review_subset_requires_bound_conditions_and_all_main_evidence(self):
+        s = self.reviewed()
+        policy = s['execution_scope']['subagent_policy']
+        policy.update(restriction='只授权 A', review_conditions={'G1': ['A']})
+        refresh_execution(s)
+        self.assertEqual('repair_state', controller.route(s)['action'])
+        s['operations'][0]['review_checks'].pop()
+        self.assertEqual('complete', controller.route(s)['action'])
+        for invalid in ({}, {'G1': []}, {'G1': ['C']}, {'G2': ['A']}, {'G1': ['A', 'A']}):
+            bad = copy.deepcopy(s)
+            bad['execution_scope']['subagent_policy']['review_conditions'] = invalid
+            refresh_execution(bad)
+            self.assertEqual('repair_state', controller.route(bad)['action'])
+        s['goals']['evidence_map']['G1'].pop()
+        self.assertEqual('repair_state', controller.route(s)['action'])
+
+    def test_preview_retains_existing_user_observations_on_targeted_followup(self):
+        s = self.reviewed()
+        op = s['operations'][0]
+        a, b = op['review_checks']
+        a.update(pending='user', preview_source='预审内容')
+        records = s['goals']['evidence_map']['G1']
+        records[0]['kind'] = 'user'
+        records.append(dict(records[0], source='后到反馈'))
+        self.assertEqual('complete', controller.route(s)['action'])
+        a['sources'] = []
+        self.assertEqual('repair_state', controller.route(s)['action'])
+        a['sources'] = ['A']
+        s['operations'].append(dict(op, id='first', reference='初审', evidence='初审报告',
+                                    review_result='incomplete', review_checks=[a, dict(b, result='incomplete')]))
+        op['review_checks'] = [b]
+        s['independent_review_evidence']['reused_checks'] = [
+            dict(operation_id='first', goal_id='G1', condition_id='A', basis='同版用户验收已收到')]
+        self.assertEqual('complete', controller.route(s)['action'])
+        records.pop()
+        self.assertEqual('repair_state', controller.route(s)['action'])
+
+    def test_multiple_observations_after_same_preview(self):
+        s = self.reviewed()
+        row = s['operations'][0]['review_checks'][0]
+        row.update(pending='user', preview_source='预审内容', sources=[])
+        records = s['goals']['evidence_map']['G1']
+        records[0].update(kind='user', source='反馈1')
+        records.append(dict(records[0], observed='第二项观察'))
+        self.assertEqual('complete', controller.route(s)['action'])
+        records[0]['after_review'] = 'rev'
+        records[-1].update(source='反馈2', after_review='rev')
+        self.assertEqual('complete', controller.route(s)['action'])
+        for change in (dict(after_review='wrong'), dict(kind='tool'), dict(product='旧版')):
+            bad = copy.deepcopy(s)
+            bad['goals']['evidence_map']['G1'][-1].update(change)
+            self.assertEqual('repair_state', controller.route(bad)['action'])
+
+    def test_existing_report_can_be_indexed_once_at_original_source(self):
+        for code_only in (True, False):
+            s = self.reviewed()
+            op = s['operations'][0]
+            checks = op.pop('review_checks')
+            if code_only:
+                s['execution_scope']['subagent_policy'].update(
+                    code_only_source=s['gates']['subagents'], restriction='旧选项第1项仅审代码')
+                proof = dict(task_id=s['task_id'], begin_source='原开工', grant_and_progress_verified=True,
+                             original_option_source='旧选项第1项', selection_source=s['gates']['subagents'])
+                previous = dict(s, status='continue', phase='review', execution_occurred=True)
+                for bad in (dict(proof, selection_source='其他授权'), dict(proof, original_option_source='')):
+                    self.assertFalse(controller.recover_receipt(previous, bad)['ok'])
+                result = controller.recover_receipt(previous, proof)
+                self.assertTrue(result['ok'], result)
+                self.assertFalse(controller.recover_receipt(result['state'], proof)['ok'])
+                s['execution_receipt'] = result['state']['execution_receipt']
+            old = copy.deepcopy(s)
+            if code_only:
+                op.update(code_only_source=s['gates']['subagents'])
+            else:
+                op.update(review_checks=checks)
+            op['coverage_recovery_source'] = '无关来源'
+            self.assertIn('retain the recorded review result: rev', controller.validate_transition(old, s))
+            op['coverage_recovery_source'] = op['evidence']
+            self.assertEqual([], controller.validate_transition(old, s))
+            self.assertEqual('complete', controller.route(s)['action'])
+            recovered = copy.deepcopy(s)
+            op['coverage_recovery_source'] = '覆盖历史'
+            self.assertIn('retain the recorded review result: rev', controller.validate_transition(recovered, s))
+
+    def test_legacy_conditions_and_shared_observation_require_both_checks(self):
+        s = self.reviewed()
+        g = s['goals']
+        g['evidence_conditions'] = {'G1': g['included'][0].pop('conditions')}
+        s['goal_scope_baseline']['included'] = copy.deepcopy(g['included'])
+        refresh_execution(s)
+        g['evidence_map']['G1'] = [dict(observed_evidence('共用记录'), condition_ids=['A', 'B'])]
+        checks = s['operations'][0]['review_checks']
+        for check in checks:
+            check['sources'] = ['共用记录']
+        self.assertEqual('complete', controller.route(s)['action'])
+        checks.pop()
+        self.assertEqual('repair_state', controller.route(s)['action'])
 
     def test_review_requirement_and_user_close(self):
         s = self.completed()
