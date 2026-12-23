@@ -18,7 +18,7 @@
 
 没有 Goal 模式时，当前目标和 `superseded_goals` 必须保留同一稳定的 `local_goal_id`。`host_id` 的处理和宿主状态报告必须遵循[旧目标记录规则](execution.md#目标范围变化与旧目标失效)。
 
-宿主 Goal 可用时，必须记录实际 `goal_tracking_host_id` 和 `goal_tracking_host_receipt`。改用 `plan` 或 `conversation` 跟踪时，必须满足[宿主目标工具协议](execution.md#宿主目标工具协议)的降级条件，并保存稳定的 `goals.local_goal_id`、`goal_tracking_fallback_reason`、`goal_tracking_fallback_evidence` 和无损转接记录或用户确认来源。禁止以展示、确认或局部编号步骤冒充宿主目标创建。
+宿主 Goal 可用时，必须记录实际 `goal_tracking_host_id` 和 `goal_tracking_host_receipt`。改用 `plan`、`markdown` 或 `conversation` 跟踪时，必须满足[宿主目标工具协议](execution.md#宿主目标工具协议)的降级条件，并保存稳定的 `goals.local_goal_id`、`goal_tracking_fallback_reason`、`goal_tracking_fallback_evidence` 和无损转接记录或用户确认来源。禁止以展示、确认或局部编号步骤冒充宿主目标创建。
 
 ### 最小必要目标
 

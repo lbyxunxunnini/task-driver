@@ -1,8 +1,8 @@
 ---
 slug: task-driver-user-88546431
 displayName: Task Driver
-version: 1.5.2
-summary: 结合上下文确认你真正想要的结果，分步推进复杂任务，支持中断续接和交付前逐项独立复核验收证据。
+version: 1.5.3
+summary: 确认复杂任务的目标并分步执行，目标工具不可用时自动切换到可持续更新的清单，中断后可接续进度。
 tags: [agent, workflow, task-management]
 license: MIT
 name: task-driver
@@ -165,7 +165,7 @@ description: >-
 
 计划展示必须包含按顺序编号的 `plan.steps`，每一步必须记录预期动作和待执行状态。目标展示必须包含 `goals.included`、`goals.excluded` 和 `goals.evidence_map`。禁止以步骤完成代替目标达成证据。
 
-创建或复用宿主 Goal 必须单独记录，并核实该动作符合宿主工具授权条件。宿主要求明确请求创建时，执行选项必须明示“复用或创建任务目标”。用户选定即取得该请求，禁止再问是否创建。恢复旧任务时以当时实际展示的选项和答复为准。宿主可用时必须有实际 `goal_tracking_mode=host`、`goal_tracking_host_id` 和 `goal_tracking_host_receipt`，并按[宿主目标工具协议](references/execution.md#宿主目标工具协议)逐项写入已确认的通过条件，核对实际读回的正文。必须有工具或宿主不可用证据才能用 `plan` 或 `conversation`。降级必须记录稳定的 `goals.local_goal_id`、原因、能力证据及无损转接记录或用户确认来源。禁止将“没有明确创建请求”“模型不确定”或“脚本失败”记作不可用。
+创建或复用宿主 Goal 必须单独记录，并核实该动作符合宿主工具授权条件。宿主要求明确请求创建时，执行选项必须明示“复用或创建任务目标”。用户选定即取得该请求，禁止再问是否创建。恢复旧任务时以当时实际展示的选项和答复为准。宿主可用时必须有实际 `goal_tracking_mode=host`、`goal_tracking_host_id` 和 `goal_tracking_host_receipt`，并按[宿主目标工具协议](references/execution.md#宿主目标工具协议)逐项写入已确认的通过条件，核对实际读回的正文。按宿主 Goal / Task → 计划工具 → 唯一摘要内 Markdown 清单 → 对话编号清单逐级检查。每一级实际不可用或受限才可继续。降级开工前必须按[清单建立与同步](references/workflow-control.md#清单建立与同步)核对逐级证据、实际建立回执和用户可见清单，执行中同步更新，恢复时先读回。降级必须记录稳定的 `goals.local_goal_id`、原因、能力证据及无损转接记录或用户确认来源。禁止将“没有明确创建请求”“模型不确定”或“脚本失败”记作不可用。
 
 需要用户验收且当前宿主开放并允许调用原生选择器时，必须用选择器提供两项。**符合预期，确认完成**和**不符合预期，继续讨论**。选择器不可用时必须按[原生适配](references/faq.md#原生选择器怎样使用)降级为正文选项，禁止仅用文字选项替代可用工具。用户确认完成后必须按完成门槛收口。用户选择继续讨论时必须保留原任务，并询问“哪一点与你的预期不一致？”。用户已说明差异时必须直接分析并继续推进，禁止重复询问。
 

@@ -150,6 +150,7 @@ def state(**updates):
         value.setdefault('goal_tracking_fallback_evidence', '测试工具能力证据')
         if isinstance(value.get('goals'), dict):
             value['goals'].setdefault('local_goal_id', 'local:test')
+    tracking_fixture(value)
     if value.get('phase') in ('verification', 'review') and value.get('execution_occurred') is False:
         value.setdefault('read_only', True)
     if value.get('local_only') is True:
@@ -192,12 +193,31 @@ def confirm_discussion_transition(s):
     return s
 
 
+def tracking_fixture(s):
+    mode = s.get('goal_tracking_mode')
+    if mode not in controller.GOAL_TRACKING_FALLBACK_MODES:
+        return
+    try:
+        readback = controller.tracking_snapshot(s)
+    except ValueError:
+        return  # Some negative cases deliberately omit the plan or goals.
+    s['tracking_checks'] = [dict(mode=name, source='工具及权限查询', result='restricted',
+                                 reason='当前环境受限', index=0)
+                            for name in controller.TRACKING_ORDER[:controller.TRACKING_ORDER.index(mode)]]
+    index = s.get('tracking_receipt', {}).get('index', 1) + 1
+    s['tracking_receipt'] = dict(mode=mode, source=f'实际更新或展示 #{index}', index=index,
+                                 readback=readback, message=controller.tracking_list(readback))
+    if mode == 'plan':
+        s['tracking_receipt']['tool_receipt'] = '计划工具更新成功'
+
+
 def refresh_execution(s):
     """Recompute the receipt after a test changes an authorization field."""
     if s.get('phase') in ('execution', 'verification', 'review'):
         if isinstance(s.get('goals'), dict):
             if s.get('goal_tracking_mode') in ('plan', 'conversation'):
                 s['goals'].setdefault('local_goal_id', 'local:test')
+        tracking_fixture(s)
         if s.get('execution_begun') is True:
             s['execution_receipt'] = controller.execution_receipt(s)
     return s
@@ -656,6 +676,7 @@ class AssuranceTests(unittest.TestCase):
         old = copy.deepcopy(s)
         s['plan']['steps'][0]['action'] = '测试计划步骤。'
         s['goals']['included'][0]['criterion'] += '。'
+        tracking_fixture(s)
         self.assertEqual([], controller.validate_transition(old, s))
         self.assertEqual([], controller.validate(s))
         s['plan']['steps'][0].update(action='替换业务动作', meaning_revision='新的操作要求')
@@ -2237,6 +2258,7 @@ class ControlTests(unittest.TestCase):
                       gates={'plan': '用户确认计划', 'goals': '用户确认目标',
                              'execution': '用户授权执行', 'subagents': '用户选择不开启'})
         start['plan']['steps'] = [{'id': 'S1', 'action': '第一步', 'status': 'pending'}]
+        tracking_fixture(start)
         start['execution_scope']['allowed_actions'] = ['第一步']
         start.pop('execution_begun')
         start.pop('execution_receipt')
@@ -3594,6 +3616,7 @@ class ControlTests(unittest.TestCase):
         self.assertEqual('check_operation',controller.route(s)['action'])
         op.update(status='succeeded',evidence='命令已完成')
         s['plan']['steps'][0].update(status='done', evidence='原操作完成')
+        tracking_fixture(s)
         s['local_done']=True
         self.assertEqual('local_complete',controller.route(s)['action'])
         op.update(status='failed',evidence='命令失败')
@@ -4331,6 +4354,7 @@ class ControlTests(unittest.TestCase):
             },
         )
         s['plan']['steps'] = [{'id': 'S1', 'action': '第一步', 'status': 'pending'}]
+        tracking_fixture(s)
         s['execution_scope']['allowed_actions'] = ['第一步']
         s.pop('execution_begun')
         s.pop('execution_receipt')
@@ -4356,6 +4380,7 @@ class ControlTests(unittest.TestCase):
                    'execution': '用户同意执行', 'subagents': '用户选择不开启'},
         )
         current['plan']['steps'][0].update(status='pending', evidence=None)
+        tracking_fixture(current)
         current.update(execution_begun=False, execution_receipt=None)
         shown = before_execution_confirmation(current)
         for previous, error in (
@@ -4505,6 +4530,7 @@ class ControlTests(unittest.TestCase):
             },
         )
         s['plan']['steps'] = [{'id': 'S1', 'action': '第一步', 'status': 'pending'}]
+        tracking_fixture(s)
         s['execution_scope']['allowed_actions'] = ['第一步']
         s.pop('execution_begun')
         s.pop('execution_receipt')
@@ -4795,6 +4821,7 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
     def test_blocked_execution_can_only_offer_the_current_ready_step(self):
         previous = self.execution()
         previous['plan']['steps'][0] = {'id': 'S1', 'action': '第一步', 'status': 'in_progress'}
+        tracking_fixture(previous)
         blocked = dict(previous, status='blocked', wait_reason='另一个外部事项受阻',
                        independent_action='第二步', independent_step_id='S2', independent_action_reviewed=True)
         code, result = self.cli('next', {'previous': previous, 'state': blocked})
@@ -4821,6 +4848,7 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
             goal_tracking_confirmation_source='用户确认改用对话编号跟踪',
         )
         current.pop('execution_receipt')
+        tracking_fixture(current)
         return current
 
     def test_incremental_operation_result_reuses_saved_previous_file(self):
@@ -4881,6 +4909,7 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
         verification = self.execution()
         verification.update(phase='verification', execution_occurred=True)
         verification['plan']['steps'][1].update(status='done', evidence='第二步已核实')
+        tracking_fixture(verification)
         for old, action in ((discussion, 'resolve_pending'), (verification, 'continue_current_phase')):
             with self.subTest(phase=old['phase']):
                 old['operations'] = [
@@ -4916,6 +4945,8 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
             for key, value in current.items() if value != old.get(key)
         ] + [{'path': ['execution_receipt'], 'remove': True}]
         current['plan']['steps'][1].update(action='修订后的第二步', meaning_revision='用户修改要求')
+        current['tracking_receipt']['readback'] = controller.tracking_snapshot(current)
+        current['tracking_receipt']['message'] = controller.tracking_list(current['tracking_receipt']['readback'])
         current['plan']['evidence'] = '修订计划已展示'
         current['execution_scope'].update(allowed_actions=['第一步', '修订后的第二步'], source='用户授权修订范围')
         current['gates'].update(plan='用户确认修订计划', execution='用户授权修订范围')
@@ -5069,6 +5100,7 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
     def test_required_regression_can_leave_next_verification_unblocked(self):
         old = self.execution()
         old['plan']['steps'][1].update(status='done', evidence='第二步现场回执')
+        tracking_fixture(old)
         old['phase'] = 'verification'
         old['execution_occurred'] = True
         old['next_action'] = '验收当前设备界面'
@@ -5138,6 +5170,7 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
         self.assertNotEqual(result['execution_receipt'], old['execution_receipt'])
         installed = dict(current, execution_begun=True, execution_receipt=result['execution_receipt'])
         reused = dict(current, goal_tracking_mode='plan', execution_reset_source='切换计划')
+        tracking_fixture(reused)
         self.assertFalse(controller.begin_execution(reused, installed)['ok'])
         reused['tracking_transfer'] = dict(current['tracking_transfer'], from_mode='conversation', to_mode='plan')
         self.assertFalse(controller.begin_execution(reused, installed)['ok'])
@@ -5194,6 +5227,7 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
     def test_renewal_preserves_in_progress_step_without_starting_it_again(self):
         old = self.execution()
         old['plan']['steps'][1]['status'] = 'in_progress'
+        tracking_fixture(old)
         current = self.renewal(old)
         result = controller.begin_execution(current, old)
         self.assertTrue(result['ok'], result)
@@ -5222,6 +5256,7 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
         current = self.renewal(old)
         current['plan'].update(evidence='修订计划已展示')
         current['plan']['steps'][1].update(action='修订后的第二步', meaning_revision='用户修改要求')
+        tracking_fixture(current)
         current['execution_scope'].update(allowed_actions=['第一步', '修订后的第二步'], source='用户授权修订范围')
         current['gates'].update(plan='用户确认修订计划', execution='用户授权修订范围')
         authorization_fixture(current)
@@ -5322,6 +5357,7 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
                 for step in current['plan']['steps'][:2] if reset_all else current['plan']['steps'][1:2]:
                     step.update(status='pending')
                     step.pop('evidence')
+                tracking_fixture(current)
                 self.assertEqual([], controller.validate(current))
                 result = controller.begin_execution(current, old)
                 self.assertFalse(result['ok'], result)

@@ -21,8 +21,9 @@ GOAL_KINDS = {'changed', 'associated'}
 EVIDENCE_KINDS = ('tool', 'artifact', 'user')
 EVIDENCE_FIELDS = ('source', 'subject', 'observed')
 COMPLETION_BASES = {'evidence', 'user_requested'}
-GOAL_TRACKING_MODES = {'host', 'plan', 'conversation', 'unavailable'}
-GOAL_TRACKING_FALLBACK_MODES = {'plan', 'conversation'}
+TRACKING_ORDER = ('host', 'plan', 'markdown', 'conversation')
+GOAL_TRACKING_MODES = {*TRACKING_ORDER, 'unavailable'}
+GOAL_TRACKING_FALLBACK_MODES = set(TRACKING_ORDER[1:])
 STEP_STATUSES = {'pending', 'in_progress', 'done', 'blocked'}
 AUTHORIZATION_GATES = ('execution', 'subagents')
 GUIDANCE = {
@@ -872,7 +873,7 @@ def lossless_tracking(s):
     transfer = s.get('tracking_transfer')
     return (s.get('goal_tracking_mode') in GOAL_TRACKING_FALLBACK_MODES
             and isinstance(transfer, dict) and transfer.get('reason') in ('unsupported', 'unavailable', 'restricted')
-            and transfer.get('from_mode') in ('host', 'plan', 'conversation', 'unavailable')
+            and transfer.get('from_mode') in GOAL_TRACKING_MODES
             and transfer.get('to_mode') == s.get('goal_tracking_mode')
             and transfer['from_mode'] != transfer['to_mode']
             and all(nonempty_text(transfer.get(k)) for k in ('notice', 'preserved_state'))
@@ -882,13 +883,107 @@ def lossless_tracking(s):
             and nonempty_text(s.get('goal_tracking_fallback_evidence')))
 
 
-def validate_goal_tracking(s, allow_superseded=False):
+def tracking_snapshot(s):
+    """Portable current progress, separate from authorization and acceptance."""
+    plan, goals = s.get('plan'), s.get('goals')
+    if not isinstance(plan, dict) or validate_plan_steps(plan, require_steps=True):
+        raise ValueError('tracking requires valid numbered plan.steps')
+    if not isinstance(goals, dict) or not nonempty_text(goals.get('local_goal_id')):
+        raise ValueError('tracking requires goals.local_goal_id')
+    steps = [{key: step[key] for key in ('id', 'action', 'status', 'reason', 'evidence', 'meaning_revision') if key in step}
+             for step in plan['steps']]
+    return deepcopy({'local_goal_id': goals['local_goal_id'], 'steps': steps,
+                     'targets': host_draft(s)['task_list']})
+
+
+def tracking_list(snapshot):
+    labels = {'pending': '待开始', 'in_progress': '进行中', 'blocked': '受阻', 'done': '已完成'}
+    lines = ['## 执行进度']
+    for step in snapshot['steps']:
+        status = step['status']
+        reason = '，' + step['reason'] if status == 'blocked' else ''
+        mark = 'x' if status == 'done' else ' '
+        item = f"{step['id']} {step['action']}（{labels[status]}{reason}）"
+        lines.append(f"- [{mark}] " + ' '.join(item.split()))
+    return '\n'.join(lines)
+
+
+def fallback_errors(s):
+    mode = s['goal_tracking_mode']
+    required = TRACKING_ORDER[:TRACKING_ORDER.index(mode)]
+    probes = s.get('tracking_checks')
+    receipt = s.get('tracking_receipt')
+    if not isinstance(probes, list) or len(probes) != len(required):
+        return ['tracking_checks required in order: ' + ', '.join(required)]
+    last = -1
+    for name, probe in zip(required, probes):
+        if (not isinstance(probe, dict) or probe.get('mode') != name
+                or probe.get('result') not in ('unsupported', 'restricted', 'unavailable')
+                or not all(nonempty_text(probe.get(k)) for k in ('source', 'reason'))
+                or type(probe.get('index')) is not int or probe['index'] < 0 or probe['index'] < last):
+            return ['tracking_checks requires ordered capability evidence for ' + name]
+        last = probe['index']
+    if (not isinstance(receipt, dict) or receipt.get('mode') != mode
+            or not nonempty_text(receipt.get('source'))
+            or type(receipt.get('index')) is not int or receipt['index'] <= last):
+        return ['tracking_receipt requires actual ' + mode + ' evidence after capability checks']
+    transfer = s.get('tracking_transfer')
+    if isinstance(transfer, dict) and lossless_tracking(s):
+        if last >= transfer['notice_index'] or transfer['transfer_index'] > receipt['index']:
+            return ['tracking_checks must precede notice and transfer must precede or match receipt']
+    try:
+        snapshot = tracking_snapshot(s)
+    except ValueError as error:
+        return [str(error)]
+    if receipt.get('readback') != snapshot:
+        return ['tracking_receipt.readback must match current local goal, steps and targets']
+    if mode == 'plan' and not nonempty_text(receipt.get('tool_receipt')):
+        return ['plan requires an actual tool update receipt']
+    if mode == 'conversation' or s.get('execution_begun') is not True:
+        if (not nonempty_text(receipt.get('message'))
+                or tracking_list(snapshot) not in receipt['message'].replace('\r\n', '\n')):
+            return ['tracking_receipt.message requires the delivered checklist']
+    if mode == 'markdown':
+        if (not nonempty_text(receipt.get('summary')) or type(receipt.get('revision')) is not int
+                or receipt['revision'] < 1):
+            return ['markdown requires summary path and saved revision']
+    return []
+
+
+def check_live_progress(s):
+    """Only compare the current checkpoint to disk, never a historical receipt."""
+    if (not isinstance(s, dict) or s.get('goal_tracking_mode') != 'markdown'
+            or s.get('phase') not in ('execution', 'verification', 'review')
+            or s.get('status') not in ('continue', 'complete', 'blocked')):
+        return []
+    receipt = s.get('tracking_receipt')
+    if not isinstance(receipt, dict) or not nonempty_text(receipt.get('summary')):
+        return ['markdown tracking requires a saved summary']
+    import discussion_record as records
+    try:
+        path = Path(receipt['summary'])
+        if not path.is_absolute() or path.suffix != '.md' or not path.is_file():
+            raise ValueError('expected an existing absolute Markdown summary path')
+        text = path.read_text(encoding='utf-8')
+        record = records.parse_record(text)
+        actual = tracking_snapshot(s)
+        if (not record or not isinstance(record.get('state'), dict)
+                or record['state'].get('task_id') != s.get('task_id') or record.get('progress') != actual
+                or records.record_revision(record) != receipt.get('revision')
+                or not text.partition(records.START)[0].rstrip().endswith('\n\n' + tracking_list(actual))):
+            raise ValueError('summary revision, progress or visible checklist is stale')
+    except (ValueError, OSError) as exc:
+        return ['markdown tracking readback failed: ' + str(exc)]
+    return []
+
+
+def validate_goal_tracking(s, allow_superseded=False, established=True):
     errors = []
     mode = s.get('goal_tracking_mode')
     source = s.get('goal_tracking_source')
     confirmation = s.get('goal_tracking_confirmation_source')
     if not isinstance(mode, str) or mode not in GOAL_TRACKING_MODES:
-        errors.append('goal_tracking_mode must be host, plan, conversation, or unavailable')
+        errors.append('goal_tracking_mode must be host, plan, markdown, conversation, or unavailable')
     if not isinstance(source, str) or not source.strip():
         errors.append('goal_tracking_source required')
     if 'tracking_transfer' in s and not lossless_tracking(s):
@@ -906,6 +1001,8 @@ def validate_goal_tracking(s, allow_superseded=False):
             errors.append('host goal readback must match confirmed goal IDs and criteria; check host_review mapping, result, differences (nonempty text) and conflicts against the actual readback')
 
     elif mode in GOAL_TRACKING_FALLBACK_MODES:
+        if established:
+            errors.extend(fallback_errors(s))
         reason = s.get('goal_tracking_fallback_reason')
         evidence = s.get('goal_tracking_fallback_evidence')
         if not isinstance(reason, str) or not reason.strip():
@@ -926,7 +1023,7 @@ def authorization_options(state, missing):
         return ['开启独立复审', '不开启独立复审'] if 'subagents' in missing else []
 
     tracking = '复用或创建任务目标'
-    if state.get('goal_tracking_mode') in ('plan', 'conversation') and not validate_goal_tracking(state):
+    if state.get('goal_tracking_mode') in GOAL_TRACKING_FALLBACK_MODES and not validate_goal_tracking(state, established=False):
         tracking = '按已确认方式跟踪目标'
     execute = f'执行完整计划至交付，{tracking}'
     if 'subagents' in missing:
@@ -1142,7 +1239,17 @@ def goal_scope_requires_previous(s):
 
 
 
-def validate(s):
+def validate_previous(s):
+    # Old receipts may establish historical progress only. The current snapshot
+    # still needs actual checks and a fresh readback before work can continue.
+    legacy = (isinstance(s, dict) and s.get('execution_begun') is True
+              and s.get('goal_tracking_mode') in ('plan', 'conversation')
+              and 'tracking_checks' not in s and 'tracking_receipt' not in s
+              and isinstance(s.get('execution_receipt'), dict))
+    return validate(s, historical_fallback=legacy)
+
+
+def validate(s, *, historical_fallback=False):
     errors = []
     if not isinstance(s, dict):
         return ['checkpoint must be an object']
@@ -1499,13 +1606,17 @@ def validate(s):
                            (independent_checks and s.get('status') in ('wait_user', 'wait_tool'))) and not s.get('interruptions') and
                           not (s.get('local_only') is True and s.get('local_done') is True))
     needs_execution_gates = phase == 'execution' or (phase in ('verification', 'review') and s.get('execution_occurred') is not False)
+    if (needs_execution_gates and not historical_fallback and s.get('status') == 'blocked' and s.get('execution_begun') is True
+            and s.get('goal_tracking_mode') in GOAL_TRACKING_FALLBACK_MODES):
+        errors.extend(fallback_errors(s))
     if needs_execution_gates:
         if plan_required is False and plan.get('presented') is not True:
             errors.append('plan must be presented before execution')
         if not isinstance(goals, dict) or goals.get('presented') is not True:
             errors.append('goals must be presented before execution')
         if s.get('status') in ('continue', 'complete') and not querying_operation:
-            errors.extend(validate_goal_tracking(s, allow_superseded=accepting_superseded(s)))
+            errors.extend(validate_goal_tracking(s, allow_superseded=accepting_superseded(s),
+                                                 established=not historical_fallback))
             errors.extend(validate_execution_entry(s))
             errors.extend(validate_plan_steps(
                 plan,
@@ -1745,6 +1856,64 @@ def validate_branch_handoff(previous, current, old_frames, new_frames, main_reco
         return []
     return ['interruption handoff must preserve the main task; record independent user changes separately: '
             + ', '.join(sorted(changes))]
+
+
+def validate_step_transition(old_plan, new_plan, revision_source, *, both_executing):
+    errors = []
+    old_steps = old_plan.get('steps') if isinstance(old_plan, dict) and isinstance(old_plan.get('steps'), list) else []
+    new_steps = new_plan.get('steps') if isinstance(new_plan, dict) and isinstance(new_plan.get('steps'), list) else []
+    old_steps_by_id = {
+        step.get('id'): step for step in old_steps
+        if isinstance(step, dict) and isinstance(step.get('id'), str)
+    }
+    new_steps_by_id = {
+        step.get('id'): step for step in new_steps
+        if isinstance(step, dict) and isinstance(step.get('id'), str)
+    }
+    old_step_order = [step.get('id') for step in old_steps if isinstance(step, dict)]
+    new_step_order = [step.get('id') for step in new_steps if isinstance(step, dict)]
+    for ident in set(old_steps_by_id) & set(new_steps_by_id):
+        old_step, new_step = old_steps_by_id[ident], new_steps_by_id[ident]
+        if (old_step.get('status') == 'done' and
+                old_step.get('meaning_revision') == new_step.get('meaning_revision') and
+                new_step.get('status') != 'done'):
+            errors.append('completed plan step cannot change status')
+    same_plan_identity = (
+        isinstance(old_plan, dict) and isinstance(new_plan, dict) and
+        old_plan.get('evidence') == new_plan.get('evidence') and
+        both_executing
+    )
+    if same_plan_identity and (old_steps_by_id or new_steps_by_id):
+        if set(old_steps_by_id) != set(new_steps_by_id):
+            errors.append('plan step ids cannot change without a new plan')
+        if old_step_order != new_step_order:
+            errors.append('plan step order cannot change')
+        for ident in set(old_steps_by_id) & set(new_steps_by_id):
+            old_step, new_step = old_steps_by_id[ident], new_steps_by_id[ident]
+            if old_step.get('meaning_revision') != new_step.get('meaning_revision'):
+                errors.append('plan step action cannot change without a new plan')
+            old_status, new_status = old_step.get('status'), new_step.get('status')
+            if old_status == new_status:
+                continue
+            if new_status == 'done' and old_status != 'in_progress':
+                errors.append('plan step can become done only from in_progress')
+            elif new_status == 'in_progress' and old_status not in ('pending', 'blocked'):
+                errors.append('plan step can start only from pending or blocked')
+        if (set(old_steps_by_id) != set(new_steps_by_id) or
+                any(old_steps_by_id.get(ident, {}).get('meaning_revision') != new_steps_by_id.get(ident, {}).get('meaning_revision')
+                    for ident in set(old_steps_by_id) & set(new_steps_by_id))):
+            if (not isinstance(revision_source, str) or
+                    not revision_source.strip()):
+                errors.append('changed plan steps require plan_revision_source')
+    if (not same_plan_identity and isinstance(old_plan, dict) and old_plan.get('presented') is True and
+            (old_steps_by_id or new_steps_by_id) and
+            (old_step_order != new_step_order or
+             any(old_steps_by_id.get(ident, {}).get('meaning_revision') != new_steps_by_id.get(ident, {}).get('meaning_revision')
+                 for ident in set(old_steps_by_id) | set(new_steps_by_id)))):
+        if (not isinstance(revision_source, str) or
+                not revision_source.strip()):
+            errors.append('changed plan steps require plan_revision_source')
+    return errors
 
 
 def validate_transition(previous, current, *, verified_corrections=(), verified_resume=False,
@@ -2150,6 +2319,16 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
         if (transfer.get('from_mode') != previous.get('goal_tracking_mode')
                 or (isinstance(prior, dict) and prior.get('notice') == transfer.get('notice'))):
             errors.append('tracking_transfer requires a fresh notice from the previous mode')
+    old_receipt = previous.get('tracking_receipt')
+    new_receipt = current.get('tracking_receipt')
+    if (old_execution_begun and current.get('goal_tracking_mode') in GOAL_TRACKING_FALLBACK_MODES
+            and previous.get('goal_tracking_mode') == current.get('goal_tracking_mode')
+            and isinstance(old_receipt, dict) and isinstance(new_receipt, dict)
+            and old_receipt.get('readback') != new_receipt.get('readback')):
+        if (type(old_receipt.get('index')) is not int or type(new_receipt.get('index')) is not int
+                or new_receipt['index'] <= old_receipt['index']
+                or new_receipt.get('source') == old_receipt.get('source')):
+            errors.append('changed progress requires a newer tracking event and source')
     if old_tracking != new_tracking:
         if old_execution_begun and not new_execution_begun and not current.get('execution_reset_source'):
             errors.append('changed goal tracking requires execution_reset_source')
@@ -2160,60 +2339,10 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
             errors.append('changed goal tracking requires a new confirmation source')
         if old_execution_begun and current.get('execution_receipt') == previous.get('execution_receipt'):
             errors.append('changed goal tracking requires a new execution_receipt')
-    old_steps = old_plan.get('steps') if isinstance(old_plan, dict) and isinstance(old_plan.get('steps'), list) else []
-    new_steps = new_plan.get('steps') if isinstance(new_plan, dict) and isinstance(new_plan.get('steps'), list) else []
-    old_steps_by_id = {
-        step.get('id'): step for step in old_steps
-        if isinstance(step, dict) and isinstance(step.get('id'), str)
-    }
-    new_steps_by_id = {
-        step.get('id'): step for step in new_steps
-        if isinstance(step, dict) and isinstance(step.get('id'), str)
-    }
-    old_step_order = [step.get('id') for step in old_steps if isinstance(step, dict)]
-    new_step_order = [step.get('id') for step in new_steps if isinstance(step, dict)]
-    for ident in set(old_steps_by_id) & set(new_steps_by_id):
-        old_step, new_step = old_steps_by_id[ident], new_steps_by_id[ident]
-        if (old_step.get('status') == 'done' and
-                old_step.get('meaning_revision') == new_step.get('meaning_revision') and
-                new_step.get('status') != 'done'):
-            errors.append('completed plan step cannot change status')
-    same_plan_identity = (
-        isinstance(old_plan, dict) and isinstance(new_plan, dict) and
-        old_plan.get('evidence') == new_plan.get('evidence') and
-        previous.get('phase') in ('execution', 'verification', 'review') and
-        current.get('phase') in ('execution', 'verification', 'review')
-    )
-    if same_plan_identity and (old_steps_by_id or new_steps_by_id):
-        if set(old_steps_by_id) != set(new_steps_by_id):
-            errors.append('plan step ids cannot change without a new plan')
-        if old_step_order != new_step_order:
-            errors.append('plan step order cannot change')
-        for ident in set(old_steps_by_id) & set(new_steps_by_id):
-            old_step, new_step = old_steps_by_id[ident], new_steps_by_id[ident]
-            if old_step.get('meaning_revision') != new_step.get('meaning_revision'):
-                errors.append('plan step action cannot change without a new plan')
-            old_status, new_status = old_step.get('status'), new_step.get('status')
-            if old_status == new_status:
-                continue
-            if new_status == 'done' and old_status != 'in_progress':
-                errors.append('plan step can become done only from in_progress')
-            elif new_status == 'in_progress' and old_status not in ('pending', 'blocked'):
-                errors.append('plan step can start only from pending or blocked')
-        if (set(old_steps_by_id) != set(new_steps_by_id) or
-                any(old_steps_by_id.get(ident, {}).get('meaning_revision') != new_steps_by_id.get(ident, {}).get('meaning_revision')
-                    for ident in set(old_steps_by_id) & set(new_steps_by_id))):
-            if (not isinstance(current.get('plan_revision_source'), str) or
-                    not current['plan_revision_source'].strip()):
-                errors.append('changed plan steps require plan_revision_source')
-    if (not same_plan_identity and isinstance(old_plan, dict) and old_plan.get('presented') is True and
-            (old_steps_by_id or new_steps_by_id) and
-            (old_step_order != new_step_order or
-             any(old_steps_by_id.get(ident, {}).get('meaning_revision') != new_steps_by_id.get(ident, {}).get('meaning_revision')
-                 for ident in set(old_steps_by_id) | set(new_steps_by_id)))):
-        if (not isinstance(current.get('plan_revision_source'), str) or
-                not current['plan_revision_source'].strip()):
-            errors.append('changed plan steps require plan_revision_source')
+    errors.extend(validate_step_transition(
+        old_plan, new_plan, current.get('plan_revision_source'),
+        both_executing=all(item.get('phase') in ('execution', 'verification', 'review')
+                           for item in (previous, current))))
     old_goals, new_goals = previous.get('goals'), current.get('goals')
     if (isinstance(old_plan, dict) and old_plan.get('presented') is True and
             (not isinstance(old_goals, dict) or old_goals.get('presented') is not True) and
@@ -2554,6 +2683,8 @@ def missing_goal_presentation(s):
 def route(s, *, historical_view=False):
     """Return the next required category based on supplied facts, not model prose."""
     errors = validate(s)
+    if not historical_view:
+        errors.extend(check_live_progress(s))
     frames = s.get('interruptions', []) if isinstance(s, dict) else []
     if isinstance(frames, list) and frames:
         frame_errors = validate_interruptions(s)
@@ -2777,7 +2908,7 @@ def recover_receipt(state, recovery):
     elif not nonempty_text(receipt):
         return {'ok': False, 'errors': ['missing original start receipt']}
     restored = dict(state, execution_receipt=execution_receipt(state))
-    errors = validate(restored)
+    errors = validate(restored) + check_live_progress(restored)
     if not errors:
         errors.extend(validate_authorization_evidence(restored))
     if errors:
@@ -2789,7 +2920,7 @@ def begin_execution(s, previous=None):
     """Return the one-time execution receipt only after the full entry gate passes."""
     if not isinstance(s, dict):
         return {'ok': False, 'errors': ['checkpoint must be an object']}
-    errors = validate(s)
+    errors = validate(s) + check_live_progress(s)
     scope = s.get('execution_scope')
     if isinstance(scope, dict) and 'subagent_policy' not in scope:
         errors.append('begin requires execution_scope.subagent_policy')
@@ -2815,7 +2946,7 @@ def begin_execution(s, previous=None):
     if renewing:
         renewing = (
             previous.get('phase') in ('execution', 'verification', 'review') and
-            previous.get('status') != 'complete' and not validate(previous) and
+            previous.get('status') != 'complete' and not validate_previous(previous) and
             previous.get('execution_receipt') == execution_receipt(previous) and
             has_new_source(s.get('execution_reset_source'), None)
         )
@@ -3663,7 +3794,7 @@ def add_error_diagnostics(result, state, previous=None):
 
 def apply_state_changes(previous, changes):
     """Expand changes against a valid snapshot before running normal checks."""
-    errors = validate(previous)
+    errors = validate_previous(previous)
     if errors:
         raise ValueError('invalid previous state: ' + '; '.join(errors))
     if not isinstance(changes, list):
@@ -3957,7 +4088,7 @@ def check_final_record(record, history=(), *, readback=None, decision_ids=(), sa
 def main():
     parser = argparse.ArgumentParser(description='Inspect workflow state or use record-check --help for a summary.',
         epilog='JSON 输入示例见 references/workflow-control.md。先按当前阶段调用，再按返回错误定位问题。')
-    modes = ('recover-receipt', 'host-draft', 'intake', 'check', 'next', 'begin', 'final')
+    modes = ('recover-receipt', 'host-draft', 'tracking-draft', 'intake', 'check', 'next', 'begin', 'final')
     if sys.argv[1:2] == ['record-check']:
         parser.prog += ' record-check'
         for flag in ('--project', '--summary', '--turn-id', '--answer'):
@@ -3991,6 +4122,13 @@ def main():
             result = recover_receipt(payload['state'], payload['recovery'])
             print(json.dumps(result, ensure_ascii=False))
             return 0 if result['ok'] else 1
+
+        if args.mode == 'tracking-draft':
+            if not isinstance(payload, dict):
+                raise ValueError('tracking-draft requires a state object')
+            snapshot = tracking_snapshot(payload)
+            print(json.dumps({'draft': snapshot, 'checklist': tracking_list(snapshot)}, ensure_ascii=False))
+            return 0
 
         if args.mode == 'host-draft':
             if not isinstance(payload, dict) or not isinstance(payload.get('goals'), dict) or 'included' not in payload['goals']:
@@ -4045,7 +4183,7 @@ def main():
             previous is None and
             goal_scope_requires_previous(state)
         )
-        errors = validate(state)
+        errors = validate(state) + check_live_progress(state)
         if args.mode == 'final' and state.get('phase') == 'discussion':
             if previous is None:
                 errors.append('discussion handoff requires the previously checked task state')

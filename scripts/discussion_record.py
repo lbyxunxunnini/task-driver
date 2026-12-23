@@ -471,8 +471,70 @@ def render(record, state, kind, decision_id, sources):
         if history:
             sections.extend(['## 迁移时的历史记录', '\n'.join('> ' + line if line else '>' for line in history.splitlines())])
         text = '\n\n'.join(sections)
+    return with_record(text, record), answer
+
+
+def with_record(text, record):
+    if 'progress' in record:
+        text = text.rstrip() + '\n\n' + workflow.tracking_list(record['progress'])
     canonical = START + '\n```json\n' + json.dumps(record, ensure_ascii=False, indent=2) + '\n```\n' + END
-    return text.rstrip() + '\n\n' + canonical + '\n', answer
+    return text.rstrip() + '\n\n' + canonical + '\n'
+
+
+def progress(summary, request):
+    """Update only the projection and canonical progress of the existing summary."""
+    text = summary.read_text(encoding='utf-8')
+    record = parse_record(text)
+    expected = request.get('record_revision')
+    if record is None or type(expected) is not int or expected != record_revision(record):
+        raise ValueError('progress requires the current canonical summary revision')
+    state = request['state']
+    if (not isinstance(state, dict) or not workflow.nonempty_text(state.get('task_id'))
+            or state['task_id'] != record['state'].get('task_id')):
+        raise ValueError('progress requires the same task_id as the canonical summary')
+    snapshot = workflow.tracking_snapshot(state)
+    plan = state['plan']
+    if plan.get('presented') is not True or not workflow.nonempty_text(plan.get('evidence')):
+        raise ValueError('progress requires a presented plan with evidence')
+    revision_source = state.get('plan_revision_source')
+    revised = workflow.has_new_source(revision_source, record.get('progress_revision_source'))
+    before, _, after = text.partition(START)
+    if after.split(END, 1)[1].strip():
+        raise ValueError('preserve content following the record before updating progress')
+    before = before.rstrip()
+    old = record.get('progress')
+    if old is not None:
+        if old['local_goal_id'] != snapshot['local_goal_id']:
+            raise ValueError('cannot replace progress of a different local goal')
+        previous_plan = dict(steps=old['steps'], presented=True, evidence=record.get('progress_plan_source'))
+        if previous_plan['evidence'] != plan['evidence'] and not revised:
+            raise ValueError('changed plan evidence requires a new plan_revision_source')
+        errors = workflow.validate_step_transition(previous_plan, plan, revision_source, both_executing=True)
+        if errors:
+            raise ValueError('; '.join(errors))
+        current = {step['id']: step for step in snapshot['steps']}
+        for step in old['steps']:
+            updated = current.get(step['id'])
+            if step['status'] == 'done' and updated != step:
+                if not revised:
+                    raise ValueError('changing completed work requires a new plan_revision_source')
+                record.setdefault('progress_history', []).append({
+                    'revision': expected, 'previous': step, 'source': revision_source})
+        suffix = '\n\n' + workflow.tracking_list(old)
+        if not before.endswith(suffix):
+            raise ValueError('checklist changed outside the record; reconcile before writing')
+        before = before[:-len(suffix)]
+    if revised:
+        record['progress_revision_source'] = revision_source
+    record.update(progress=snapshot, progress_plan_source=plan['evidence'], record_revision=expected + 1)
+    data = with_record(before, record)
+    if parse_record(data) != record:
+        raise ValueError('invalid progress record')
+    saved = atomic_write(summary, data.encode('utf-8'), expected, expected + 1).decode('utf-8')
+    if saved != data:
+        raise ValueError('progress readback mismatch')
+    return {'ok': True, 'summary': str(summary), 'revision': expected + 1,
+            'readback': parse_record(saved)['progress'], 'checklist': workflow.tracking_list(snapshot)}
 
 
 def changed_readback(original, saved, previous, current, target, turn, source_paths, sources, patch):
@@ -959,7 +1021,7 @@ def finalize(project, summary, review_input):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=('initialize', 'inspect', 'prepare', 'finalize'))
+    parser.add_argument('mode', choices=('initialize', 'inspect', 'progress', 'prepare', 'finalize'))
     parser.add_argument('--project', required=True)
     parser.add_argument('--summary', required=True)
     parser.add_argument('--source', action='append', default=[])
@@ -976,6 +1038,9 @@ def main():
         if args.mode == 'initialize':
             request = json.load(sys.stdin) if args.request == '-' else load_json(local_path(project, args.request))
             result = initialize(summary, request)
+        elif args.mode == 'progress':
+            request = json.load(sys.stdin) if args.request == '-' else load_json(local_path(project, args.request))
+            result = progress(summary, request)
         elif args.mode == 'inspect':
             data = summary.read_bytes()
             canonical = parse_record(data.decode('utf-8').replace('\r\n', '\n'))

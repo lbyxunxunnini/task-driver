@@ -219,7 +219,7 @@ python3 /absolute/path/task-driver/scripts/workflow_control.py next \
 
 ### 目标回读与转接
 
-用 `goal_tracking_mode`、`goal_tracking_source` 记录真实跟踪。宿主或用户确认的方式保留 `goal_tracking_confirmation_source`。宿主必须有实际 `goal_tracking_host_id` 和非空文本 `goal_tracking_host_receipt`。结构化回执可用原始 JSON 文本保存，读回的目标列表另填 `goal_tracking_host_readback`。`plan` 或 `conversation` 必须有稳定的 `goals.local_goal_id`、`goal_tracking_fallback_reason` 和 `goal_tracking_fallback_evidence`。符合[无损转接条件](execution.md#宿主目标工具协议)时用 `tracking_transfer` 代替新增确认，填原载体 `from_mode`（首次目标工具受限填 host）、本次载体 `to_mode`（plan 或 conversation）、`reason:unsupported|unavailable|restricted`、实际告知位置 `notice`、同一事件记录中的通知序号 `notice_index` 与首次转接序号 `transfer_index`（按原消息和工具事件发生顺序从零计，通知必须在前，对话跟踪以登记编号为转接）、原 ID 与进度证据的保存位置 `preserved_state`、`lossless:true` 和 `conflicts:[]`。每次切换用新的真实通知，按同一份事件记录核对时序和原授权，禁止以缺授权或不可确定的结果转接。跟踪方式为 `unavailable` 时禁止进入执行。仅换载体沿用业务授权并按上文续签。
+用 `goal_tracking_mode`、`goal_tracking_source` 记录真实跟踪。宿主或用户确认的方式保留 `goal_tracking_confirmation_source`。宿主必须有实际 `goal_tracking_host_id` 和非空文本 `goal_tracking_host_receipt`。结构化回执可用原始 JSON 文本保存，读回的目标列表另填 `goal_tracking_host_readback`。`plan`、`markdown` 或 `conversation` 必须有稳定的 `goals.local_goal_id`、`goal_tracking_fallback_reason` 和 `goal_tracking_fallback_evidence`。符合[无损转接条件](execution.md#宿主目标工具协议)时用 `tracking_transfer` 代替新增确认，填原载体 `from_mode`（首次目标工具受限填 host）、本次载体 `to_mode`（plan、markdown 或 conversation）、`reason:unsupported|unavailable|restricted`、实际告知位置 `notice`、同一事件记录中的通知序号 `notice_index` 与首次转接序号 `transfer_index`（按原消息和工具事件发生顺序从零计，通知必须在前，对话跟踪以实际展示为转接）、原 ID 与进度证据的保存位置 `preserved_state`、`lossless:true` 和 `conflicts:[]`。每次切换用新的真实通知，按同一份事件记录核对时序和原授权，禁止以缺授权或不可确定的结果转接。跟踪方式为 `unavailable` 时禁止进入执行。仅换载体沿用业务授权并按上文续签。
 
 `host` 模式按真实工具设置 `goal_tracking_host_kind: aggregate | task_list`。将创建、查询或更新实际返回的宿主 ID 与正文保存到 `goal_tracking_host_readback`（如 `[{"host_id":"实际 ID","objective":"实际读回正文"}]`）。任务列表 ID 各不相同，主宿主 ID 对应其中一项。每次实际读回后主控都逐项对照已确认的验收条件，填写顶层 `host_review` 的 `mapping`、`result`、`differences` 和 `conflicts`。映射是宿主 ID 到目标 ID 数组，聚合一条覆盖全部，列表每条对应一个目标。`differences` 用非空字符串概括实际差异，无差异也如实说明。等义填 `result:equivalent` 和 `conflicts:[]`；发现冲突时记录依据并先处理，禁止按等义推进。实际读回保留于原字段，复核只记映射和结论。旧记录从真实返回补录，不为补录重建目标。
 
@@ -228,6 +228,25 @@ python3 /absolute/path/task-driver/scripts/workflow_control.py next \
 主控须语义核对每个 `independent_action` 确属当前授权，并显式填写顶层 `independent_action_reviewed:true`。等待用户或工具时，只能采取 `read_only_scope.allowed_actions` 覆盖的只读动作，并标记 `independent_action_read_only:true`。非只读独立动作须满足执行入口、当前授权和有效回执，`independent_step_id` 必须是当前可执行步骤 ID。
 
 进入验证或审查时必须按事实显式填 `execution_occurred`。已实施填 `true`，仅取得 begin 不代表已实施。若 `execution_occurred:false`，必须显式设置 `read_only:true`。缺少该标记时必须按执行入口未完成处理，禁止借已有结果直接写报告或业务产物。
+
+### 清单建立与同步
+
+按[宿主目标工具协议](execution.md#宿主目标工具协议)先核对授权、冲突和实际能力。宿主目标可用时沿用原回执路径。降级保留上节字段，执行前另交以下两项。先核实并记录，再通知、建立、读回，最后 `begin`。按同一事件序列从零编号，禁止用假序号占位。
+
+1. 顶层 `tracking_checks` 按 host → plan → markdown 顺序只列所选模式之前的全部层级。每项填 `mode`、真实操作或约束出处 `source`、具体原因 `reason`、`result:unsupported|restricted|unavailable`、事件序号 `index`。同一份能力清单能证明多项时可同序，但必须分别评估；最后一项早于自动转接通知。Markdown 受限须有实际写入限制或失败依据。可修复错误先处理，缺授权、未知结果不能列作不可用。
+2. 顶层 `tracking_receipt` 填所选 `mode`、实际更新或展示位置 `source`、事件序号 `index` 和核实后的 `readback`。首次回执不得早于转接。同载体进度变化须用严格递增的事件序号及新的实际事件出处，保留原转接顺序和稳定的 `goal_tracking_source`。原载体、授权及结构未变时不重复开工。原有 Plan 或对话记录如保留有效的结构化开工回执，可按旧格式证明此前进度，不得用它代替本次检查。旧任务缺证时从实际记录补齐，不能虚构历史，必要时重新检查并同步当前进度。
+
+将当前状态传给 `python3 scripts/workflow_control.py tracking-draft --state -`。返回 `checklist` 和规范化 `draft`，后者含 `local_goal_id`、按原序的 `steps`（id、action、status 和已有 reason、evidence、meaning_revision）、按目标 ID 索引验收条件的 `targets`。只使用安全证据引用。草稿不证明实际送达。核实真实载体及实际进度后按此结构填 `readback`，不把清单勾选当作目标验收。所有降级模式开工前都要实际展示完整的 `checklist`，将实发正文填入 `tracking_receipt.message`，回查真实送达位置。后续对话模式每次同步也需提供实发正文。各模式另有以下要求。
+
+- `plan` 另填 `tool_receipt`，引用实际创建、复用同步或更新回执。用工具回执和已展示的步骤清单分别核对目标和步骤。
+- `markdown` 在原有受控摘要执行下列命令，标准输入为 `{"record_revision":当前整数版本,"state":当前状态对象}`。先用 `inspect` 核对任务与版本。摘要与执行状态的 `task_id` 必须一致，不得回退未变的已完成步骤。调整已完成内容先核实计划修订来源，旧证据保留在 `progress_history`。命令仅更新执行进度区域和受控记录，沿用并发保护，核对实际写入。将返回的绝对路径 `summary`、新版本 `revision`、`readback` 并入回执，并展示 `checklist`。旧手工摘要按原流程先无损迁移，禁止另建副本。当前开工与检查会复读磁盘，历史状态按当时的回执核对。
+- `conversation` 另填 `message`，引用实际发出且包含完整 `checklist` 的正文原文，在对话内同步保留编号目标、状态、证据与恢复点。未实际展示不能用拟发正文替代。
+
+```bash
+python3 scripts/discussion_record.py progress --project /project --summary .task-driver/原计划摘要.md --request -
+```
+
+步骤、受阻原因、验收目标或步骤证据变化后，先在同一载体同步再检查当前状态。恢复时先核对原清单和最新可用能力。换载体遵守上节转接及续签条件。脚本检查结构、时序和读回一致性，宿主事件真伪、授权及实际含义由模型回查原始记录。
 
 ### 暂停与目标状态
 
