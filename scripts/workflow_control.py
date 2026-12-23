@@ -21,9 +21,10 @@ GOAL_KINDS = {'changed', 'associated'}
 EVIDENCE_KINDS = ('tool', 'artifact', 'user')
 EVIDENCE_FIELDS = ('source', 'subject', 'observed')
 COMPLETION_BASES = {'evidence', 'user_requested'}
-TRACKING_ORDER = ('host', 'plan', 'markdown', 'conversation')
-GOAL_TRACKING_MODES = {*TRACKING_ORDER, 'unavailable'}
-GOAL_TRACKING_FALLBACK_MODES = set(TRACKING_ORDER[1:])
+GOAL_TRACKING_MODES = ('host', 'markdown', 'conversation', 'unavailable')
+HISTORICAL_GOAL_MODES = (*GOAL_TRACKING_MODES, 'plan')
+GOAL_TRACKING_FALLBACK_MODES = ('markdown', 'conversation')
+PLAN_TRACKING_MODES = ('plan', 'markdown', 'conversation')
 STEP_STATUSES = {'pending', 'in_progress', 'done', 'blocked'}
 AUTHORIZATION_GATES = ('execution', 'subagents')
 GUIDANCE = {
@@ -871,16 +872,17 @@ def host_objectives_match(s, host_id, allow_superseded=False):
 
 def lossless_tracking(s):
     transfer = s.get('tracking_transfer')
-    return (s.get('goal_tracking_mode') in GOAL_TRACKING_FALLBACK_MODES
-            and isinstance(transfer, dict) and transfer.get('reason') in ('unsupported', 'unavailable', 'restricted')
-            and transfer.get('from_mode') in GOAL_TRACKING_MODES
+    return (isinstance(transfer, dict) and transfer.get('reason') in ('unsupported', 'unavailable', 'restricted')
+            and transfer.get('from_mode') in HISTORICAL_GOAL_MODES
             and transfer.get('to_mode') == s.get('goal_tracking_mode')
-            and transfer['from_mode'] != transfer['to_mode']
+            and transfer.get('from_plan') in PLAN_TRACKING_MODES
+            and transfer.get('to_plan') == s.get('plan_tracking_mode')
+            and (transfer['from_mode'], transfer['from_plan']) != (transfer['to_mode'], transfer.get('to_plan'))
             and all(nonempty_text(transfer.get(k)) for k in ('notice', 'preserved_state'))
             and type(transfer.get('notice_index')) is int and type(transfer.get('transfer_index')) is int
             and 0 <= transfer['notice_index'] < transfer['transfer_index']
             and transfer.get('lossless') is True and transfer.get('conflicts') == []
-            and nonempty_text(s.get('goal_tracking_fallback_evidence')))
+            and (s.get('goal_tracking_mode') == 'host' or nonempty_text(s.get('goal_tracking_fallback_evidence'))))
 
 
 def tracking_snapshot(s):
@@ -908,11 +910,25 @@ def tracking_list(snapshot):
     return '\n'.join(lines)
 
 
-def fallback_errors(s):
-    mode = s['goal_tracking_mode']
-    required = TRACKING_ORDER[:TRACKING_ORDER.index(mode)]
-    probes = s.get('tracking_checks')
+def tracking_errors(s):
+    goal = s.get('goal_tracking_mode')
+    mode = s.get('plan_tracking_mode')
+    if mode not in PLAN_TRACKING_MODES:
+        return ['plan_tracking_mode must be plan, markdown or conversation']
+    if goal in GOAL_TRACKING_FALLBACK_MODES and mode != 'plan' and goal != mode:
+        return ['local goal and plan must use the same available summary or conversation']
+    required = []
+    if goal != 'host':
+        required.append('host')
+    if mode != 'plan':
+        required.append('plan')
     receipt = s.get('tracking_receipt')
+    if not isinstance(receipt, dict):
+        return ['tracking_receipt required for current plan']
+    dual = goal == 'host' and mode == 'plan'
+    if 'conversation' in (goal, mode) or (dual and 'summary' not in receipt):
+        required.append('markdown')
+    probes = s.get('tracking_checks')
     if not isinstance(probes, list) or len(probes) != len(required):
         return ['tracking_checks required in order: ' + ', '.join(required)]
     last = -1
@@ -923,7 +939,7 @@ def fallback_errors(s):
                 or type(probe.get('index')) is not int or probe['index'] < 0 or probe['index'] < last):
             return ['tracking_checks requires ordered capability evidence for ' + name]
         last = probe['index']
-    if (not isinstance(receipt, dict) or receipt.get('mode') != mode
+    if (receipt.get('mode') != mode
             or not nonempty_text(receipt.get('source'))
             or type(receipt.get('index')) is not int or receipt['index'] <= last):
         return ['tracking_receipt requires actual ' + mode + ' evidence after capability checks']
@@ -937,13 +953,17 @@ def fallback_errors(s):
         return [str(error)]
     if receipt.get('readback') != snapshot:
         return ['tracking_receipt.readback must match current local goal, steps and targets']
-    if mode == 'plan' and not nonempty_text(receipt.get('tool_receipt')):
-        return ['plan requires an actual tool update receipt']
-    if mode == 'conversation' or s.get('execution_begun') is not True:
+    if mode == 'plan':
+        event = receipt.get('tool_receipt')
+        if (receipt.get('success', True) is not True or
+                not (nonempty_text(event) and event.strip() != '{}' or
+                     event == {} and receipt.get('success') is True)):
+            return ['plan requires an actual tool update receipt']
+    if 'conversation' in (goal, mode) or s.get('execution_begun') is not True:
         if (not nonempty_text(receipt.get('message'))
                 or tracking_list(snapshot) not in receipt['message'].replace('\r\n', '\n')):
             return ['tracking_receipt.message requires the delivered checklist']
-    if mode == 'markdown':
+    if 'markdown' in (goal, mode) or (dual and 'summary' in receipt):
         if (not nonempty_text(receipt.get('summary')) or type(receipt.get('revision')) is not int
                 or receipt['revision'] < 1):
             return ['markdown requires summary path and saved revision']
@@ -952,11 +972,15 @@ def fallback_errors(s):
 
 def check_live_progress(s):
     """Only compare the current checkpoint to disk, never a historical receipt."""
-    if (not isinstance(s, dict) or s.get('goal_tracking_mode') != 'markdown'
+    if not isinstance(s, dict):
+        return []
+    receipt = s.get('tracking_receipt')
+    modes = s.get('goal_tracking_mode'), s.get('plan_tracking_mode')
+    persisted = 'markdown' in modes or (modes == ('host', 'plan') and isinstance(receipt, dict) and 'summary' in receipt)
+    if (not persisted
             or s.get('phase') not in ('execution', 'verification', 'review')
             or s.get('status') not in ('continue', 'complete', 'blocked')):
         return []
-    receipt = s.get('tracking_receipt')
     if not isinstance(receipt, dict) or not nonempty_text(receipt.get('summary')):
         return ['markdown tracking requires a saved summary']
     import discussion_record as records
@@ -977,18 +1001,33 @@ def check_live_progress(s):
     return []
 
 
-def validate_goal_tracking(s, allow_superseded=False, established=True):
+def validate_goal_tracking(s, allow_superseded=False, established=True, historical=False):
     errors = []
     mode = s.get('goal_tracking_mode')
     source = s.get('goal_tracking_source')
     confirmation = s.get('goal_tracking_confirmation_source')
-    if not isinstance(mode, str) or mode not in GOAL_TRACKING_MODES:
-        errors.append('goal_tracking_mode must be host, plan, markdown, conversation, or unavailable')
+    if mode not in (HISTORICAL_GOAL_MODES if historical else GOAL_TRACKING_MODES):
+        errors.append('goal_tracking_mode must be host, markdown, conversation, or unavailable')
     if not isinstance(source, str) or not source.strip():
         errors.append('goal_tracking_source required')
-    if 'tracking_transfer' in s and not lossless_tracking(s):
+    if established:
+        errors.extend(tracking_errors(s))
+    history = s.get('goal_recreate_history', [])
+    if not isinstance(history, list) or not all(nonempty_text(item) for item in history):
+        errors.append('invalid goal recreation history')
+    elif 'goal_recreate_source' in s and any(
+            not has_new_source(s['goal_recreate_source'], item) for item in history):
+        errors.append('previous recreation request already used')
+    if ('goal_recreate_source' in s or history) and 'goal_deleted_source' not in s:
+        errors.append('goal recreation must identify the deletion')
+    if 'goal_deleted_source' in s:
+        if not nonempty_text(s['goal_deleted_source']):
+            errors.append('goal deletion requires an actual source')
+        elif mode == 'host' and not has_new_source(s.get('goal_recreate_source'), s['goal_deleted_source']):
+            errors.append('recreating a deleted goal requires a new user request')
+    if 'tracking_transfer' in s and not historical and not lossless_tracking(s):
         errors.append('tracking_transfer requires lossless fallback with notice_index before transfer_index')
-    if not nonempty_text(confirmation) and 'tracking_transfer' not in s:
+    if not nonempty_text(confirmation) and (mode == 'host' or 'tracking_transfer' not in s):
         errors.append('goal_tracking_confirmation_source required')
     if mode == 'host':
         host_id = s.get('goal_tracking_host_id')
@@ -1000,9 +1039,7 @@ def validate_goal_tracking(s, allow_superseded=False, established=True):
         if not host_objectives_match(s, host_id, allow_superseded):
             errors.append('host goal readback must match confirmed goal IDs and criteria; check host_review mapping, result, differences (nonempty text) and conflicts against the actual readback')
 
-    elif mode in GOAL_TRACKING_FALLBACK_MODES:
-        if established:
-            errors.extend(fallback_errors(s))
+    elif mode in GOAL_TRACKING_FALLBACK_MODES or (historical and mode == 'plan'):
         reason = s.get('goal_tracking_fallback_reason')
         evidence = s.get('goal_tracking_fallback_evidence')
         if not isinstance(reason, str) or not reason.strip():
@@ -1172,8 +1209,11 @@ def execution_authorization_payload(s):
             **goal_refs(goals),
         },
         'gates': {k: gates.get(k) for k in GATES} if isinstance(gates, dict) else {},
-        'goal_tracking': {k: s.get('goal_tracking_' + k) for k in
-                          ('mode', 'source', 'confirmation_source', 'host_id', 'host_receipt')},
+        'goal_tracking': {
+            **{k: s.get('goal_tracking_' + k) for k in
+               ('mode', 'source', 'confirmation_source', 'host_id', 'host_receipt')},
+            **{k: s[k] for k in ('plan_tracking_mode', 'goal_deleted_source', 'goal_recreate_source', 'goal_recreate_history') if k in s},
+        },
         'execution_scope': scope_refs(s.get('execution_scope')),
     }
 
@@ -1243,10 +1283,27 @@ def validate_previous(s):
     # Old receipts may establish historical progress only. The current snapshot
     # still needs actual checks and a fresh readback before work can continue.
     legacy = (isinstance(s, dict) and s.get('execution_begun') is True
-              and s.get('goal_tracking_mode') in ('plan', 'conversation')
-              and 'tracking_checks' not in s and 'tracking_receipt' not in s
+              and 'plan_tracking_mode' not in s
               and isinstance(s.get('execution_receipt'), dict))
-    return validate(s, historical_fallback=legacy)
+    errors = validate(s, historical_fallback=legacy)
+    if not legacy:
+        return errors
+    # Check the old single carrier without altering the signed authorization.
+    mode = s.get('goal_tracking_mode')
+    if mode not in PLAN_TRACKING_MODES:
+        if 'tracking_transfer' in s:
+            errors.append('legacy host cannot claim a fallback transfer')
+        return errors
+    snapshot = dict(s, plan_tracking_mode=mode)
+    transfer = s.get('tracking_transfer')
+    if 'tracking_transfer' in s:
+        if isinstance(transfer, dict):
+            snapshot['tracking_transfer'] = dict(transfer, from_plan=mode, to_plan=mode)
+        if not lossless_tracking(snapshot):
+            errors.append('invalid historical tracking transfer')
+    if mode == 'markdown' or 'tracking_checks' in s or 'tracking_receipt' in s:
+        errors.extend(tracking_errors(snapshot))
+    return errors
 
 
 def validate(s, *, historical_fallback=False):
@@ -1606,9 +1663,9 @@ def validate(s, *, historical_fallback=False):
                            (independent_checks and s.get('status') in ('wait_user', 'wait_tool'))) and not s.get('interruptions') and
                           not (s.get('local_only') is True and s.get('local_done') is True))
     needs_execution_gates = phase == 'execution' or (phase in ('verification', 'review') and s.get('execution_occurred') is not False)
-    if (needs_execution_gates and not historical_fallback and s.get('status') == 'blocked' and s.get('execution_begun') is True
-            and s.get('goal_tracking_mode') in GOAL_TRACKING_FALLBACK_MODES):
-        errors.extend(fallback_errors(s))
+    if (needs_execution_gates and not historical_fallback and s.get('status') == 'blocked'
+            and s.get('execution_begun') is True):
+        errors.extend(tracking_errors(s))
     if needs_execution_gates:
         if plan_required is False and plan.get('presented') is not True:
             errors.append('plan must be presented before execution')
@@ -1616,7 +1673,7 @@ def validate(s, *, historical_fallback=False):
             errors.append('goals must be presented before execution')
         if s.get('status') in ('continue', 'complete') and not querying_operation:
             errors.extend(validate_goal_tracking(s, allow_superseded=accepting_superseded(s),
-                                                 established=not historical_fallback))
+                                                 established=not historical_fallback, historical=historical_fallback))
             errors.extend(validate_execution_entry(s))
             errors.extend(validate_plan_steps(
                 plan,
@@ -2313,16 +2370,35 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
     old_tracking = (previous_authorization['goals']['local_goal_id'], previous_authorization['goal_tracking'])
     new_tracking = (current_authorization['goals']['local_goal_id'], current_authorization['goal_tracking'])
     transfer = current.get('tracking_transfer')
-    if (isinstance(transfer, dict) and old_execution_begun and
-            previous.get('goal_tracking_mode') != current.get('goal_tracking_mode')):
-        prior = previous.get('tracking_transfer')
-        if (transfer.get('from_mode') != previous.get('goal_tracking_mode')
+    history = previous.get('goal_recreate_history', [])
+    if previous.get('goal_recreate_source'):
+        if previous.get('goal_deleted_source') != current.get('goal_deleted_source'):
+            if isinstance(history, list):
+                history = history + [previous['goal_recreate_source']]
+        elif current.get('goal_recreate_source') != previous['goal_recreate_source']:
+            errors.append('preserve recreation request for this deletion')
+    if current.get('goal_recreate_history', []) != history:
+        errors.append('preserve prior recreation requests across recovery')
+    if previous.get('goal_deleted_source') and current.get('goal_deleted_source') != previous['goal_deleted_source']:
+        if not has_new_source(current.get('goal_deleted_source'), previous['goal_deleted_source']):
+            errors.append('preserve user deletion across recovery')
+    old_mode = previous.get('goal_tracking_mode')
+    old_carrier = previous.get('plan_tracking_mode', old_mode if old_mode in PLAN_TRACKING_MODES else 'plan')
+    same_carriers = (old_mode, old_carrier) == (current.get('goal_tracking_mode'), current.get('plan_tracking_mode'))
+    legacy = old_execution_begun and 'plan_tracking_mode' not in previous
+    prior = previous.get('tracking_transfer')
+    if legacy and same_carriers and isinstance(transfer, dict) and old_mode in GOAL_TRACKING_FALLBACK_MODES:
+        if {k: v for k, v in transfer.items() if k not in ('from_plan', 'to_plan')} != prior:
+            errors.append('preserve original transfer when migrating unchanged local tracking')
+    if isinstance(transfer, dict) and old_execution_begun and not same_carriers:
+        if (transfer.get('from_mode') != old_mode
+                or transfer.get('from_plan') != old_carrier
                 or (isinstance(prior, dict) and prior.get('notice') == transfer.get('notice'))):
             errors.append('tracking_transfer requires a fresh notice from the previous mode')
     old_receipt = previous.get('tracking_receipt')
     new_receipt = current.get('tracking_receipt')
-    if (old_execution_begun and current.get('goal_tracking_mode') in GOAL_TRACKING_FALLBACK_MODES
-            and previous.get('goal_tracking_mode') == current.get('goal_tracking_mode')
+    if (old_execution_begun and current.get('plan_tracking_mode') in PLAN_TRACKING_MODES
+            and old_carrier == current.get('plan_tracking_mode')
             and isinstance(old_receipt, dict) and isinstance(new_receipt, dict)
             and old_receipt.get('readback') != new_receipt.get('readback')):
         if (type(old_receipt.get('index')) is not int or type(new_receipt.get('index')) is not int
@@ -2334,7 +2410,14 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
             errors.append('changed goal tracking requires execution_reset_source')
         if old_execution_begun and new_execution_begun:
             errors.append('changed goal tracking requires stopping and a new begin')
-        if ('tracking_transfer' not in current and previous.get('goal_tracking_confirmation_source') ==
+        if (old_execution_begun and previous.get('goal_tracking_mode') != 'host'
+                and current.get('goal_tracking_mode') == 'host'
+                and not nonempty_text(current.get('goal_tracking_confirmation_source'))):
+            errors.append('switching to host requires the actual goal authorization source')
+        adding_plan = (legacy and same_carriers
+                       and (old_tracking[0] == new_tracking[0] or (old_mode == 'host' and old_tracking[0] is None))
+                       and old_tracking[1] == {k: v for k, v in new_tracking[1].items() if k != 'plan_tracking_mode'})
+        if (not adding_plan and 'tracking_transfer' not in current and previous.get('goal_tracking_confirmation_source') ==
                 current.get('goal_tracking_confirmation_source')):
             errors.append('changed goal tracking requires a new confirmation source')
         if old_execution_begun and current.get('execution_receipt') == previous.get('execution_receipt'):

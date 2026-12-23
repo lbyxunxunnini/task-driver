@@ -143,7 +143,7 @@ def state(**updates):
             authorization_fixture(value)
         value.setdefault('execution_begun', True)
         value.setdefault('execution_receipt', 'test-execution-receipt')
-        value.setdefault('goal_tracking_mode', 'plan')
+        value.setdefault('goal_tracking_mode', 'conversation')
         value.setdefault('goal_tracking_source', '测试计划工具条目')
         value.setdefault('goal_tracking_confirmation_source', '测试用户确认跟踪方式')
         value.setdefault('goal_tracking_fallback_reason', '测试宿主无 Goal 工具')
@@ -194,16 +194,20 @@ def confirm_discussion_transition(s):
 
 
 def tracking_fixture(s):
-    mode = s.get('goal_tracking_mode')
-    if mode not in controller.GOAL_TRACKING_FALLBACK_MODES:
+    goal = s.get('goal_tracking_mode')
+    if goal not in ('host', 'markdown', 'conversation'):
         return
     try:
         readback = controller.tracking_snapshot(s)
     except ValueError:
         return  # Some negative cases deliberately omit the plan or goals.
+    mode = s.setdefault('plan_tracking_mode', 'plan')
+    checks = ([] if goal == 'host' else ['host']) + ([] if mode == 'plan' else ['plan'])
+    if 'conversation' in (goal, mode) or (goal, mode) == ('host', 'plan'):
+        checks.append('markdown')
     s['tracking_checks'] = [dict(mode=name, source='工具及权限查询', result='restricted',
                                  reason='当前环境受限', index=0)
-                            for name in controller.TRACKING_ORDER[:controller.TRACKING_ORDER.index(mode)]]
+                            for name in checks]
     index = s.get('tracking_receipt', {}).get('index', 1) + 1
     s['tracking_receipt'] = dict(mode=mode, source=f'实际更新或展示 #{index}', index=index,
                                  readback=readback, message=controller.tracking_list(readback))
@@ -824,7 +828,7 @@ class ControlTests(unittest.TestCase):
                  discussion_closed=True, discussion_closure_source='委托讨论闭合',
                  execution_scope={'actions_reviewed':True,'allowed_paths':['test'],'allowed_actions':['完成委托步骤'],'source':'委托执行范围'},
                  execution_begun=True, execution_receipt='委托执行回执',
-                 goal_tracking_mode='plan', goal_tracking_source='委托计划条目',
+                 goal_tracking_mode='conversation', goal_tracking_source='委托计划条目',
                  goal_tracking_confirmation_source='用户委托跟踪方式',
                  goal_tracking_fallback_reason='宿主无 Goal 工具',
                  goal_tracking_fallback_evidence='委托工具能力证据')
@@ -1195,7 +1199,7 @@ class ControlTests(unittest.TestCase):
         self.assertNotIn('authorization_missing', controller.route(dict(current, scope_limited=True)))
 
     def test_execution_options_use_confirmed_tracking_without_changing_review_only_choice(self):
-        for mode in ('plan', 'conversation'):
+        for mode in ('markdown', 'conversation'):
             tracking = dict(goal_tracking_mode=mode, goal_tracking_source='宿主能力查询回执',
                             goal_tracking_confirmation_source='用户同意本轮编号跟踪',
                             goal_tracking_fallback_reason='宿主无目标工具',
@@ -2694,7 +2698,7 @@ class ControlTests(unittest.TestCase):
                  discussion_closed=True, discussion_closure_source='目标讨论闭合',
                  execution_scope={'actions_reviewed':True,'allowed_paths':['test'],'allowed_actions':['执行目标'],'source':'目标执行范围'},
                  execution_begun=True, execution_receipt='目标执行回执',
-                 goal_tracking_mode='plan', goal_tracking_source='目标计划条目',
+                 goal_tracking_mode='conversation', goal_tracking_source='目标计划条目',
                  goal_tracking_confirmation_source='用户确认跟踪方式',
                  goal_tracking_fallback_reason='宿主无 Goal 工具',
                  goal_tracking_fallback_evidence='工具能力证据')
@@ -4201,7 +4205,7 @@ class ControlTests(unittest.TestCase):
             'host goal tracking requires goal_tracking_host_receipt',
             controller.validate(s),
         )
-        s['goal_tracking_mode'] = 'plan'
+        s['goal_tracking_mode'] = 'conversation'
         s.pop('goal_tracking_fallback_evidence')
         s['goals'].pop('local_goal_id', None)
         self.assertIn(
@@ -4229,6 +4233,7 @@ class ControlTests(unittest.TestCase):
         s.pop('execution_begun')
         s.pop('execution_receipt')
         s['plan']['steps'][0].update(status='pending', evidence=None)
+        tracking_fixture(s)
         blocks = ['G1：'+terms[0], 'G2：'+terms[1]]
         row = lambda ident, text: {'host_id':ident, 'objective':text}
         for name, returned, accepted in [
@@ -4312,9 +4317,11 @@ class ControlTests(unittest.TestCase):
         s.pop('execution_begun')
         s.pop('execution_receipt')
         s['plan']['steps'][0].update(status='pending', evidence=None)
+        tracking_fixture(s)
         receipt = controller.begin_execution(s, before_execution_confirmation(s))['execution_receipt']
         s['execution_receipt'], s['execution_begun'] = receipt, True
         s['plan']['steps'][0].update(status='done', evidence='已交付')
+        tracking_fixture(s)
         previous = copy.deepcopy(s)
         s.update(phase='review', execution_occurred=True, read_only=True,
                  prior_execution_authorization=controller.execution_authorization_payload(previous),
@@ -4325,6 +4332,7 @@ class ControlTests(unittest.TestCase):
         s['goal_scope_baseline']['included'] = copy.deepcopy(s['goals']['included'])
         s['gates']['goals'] = '用户新确认'
         s['gates']['execution'] = '用户仅要求按新口径验收现有产物'
+        tracking_fixture(s)
         self.assertEqual([], controller.validate_transition(previous, s))
         self.assertNotEqual('repair_state', controller.route(s)['action'])
         for op_status, action in [('running','check_operation'), ('unknown','check_operation'),
@@ -4844,7 +4852,7 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
         current = copy.deepcopy(previous)
         current.update(
             execution_begun=False, execution_reset_source='用户确认改用对话编号跟踪',
-            goal_tracking_mode='conversation', goal_tracking_source='原摘要中的编号',
+            goal_tracking_mode='conversation', plan_tracking_mode='conversation', goal_tracking_source='原摘要中的编号',
             goal_tracking_confirmation_source='用户确认改用对话编号跟踪',
         )
         current.pop('execution_receipt')
@@ -5162,17 +5170,17 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
         current = self.renewal(old)
         current.pop('goal_tracking_confirmation_source')
         current.update(execution_reset_source='能力查询回执',
-                       tracking_transfer=dict(from_mode='host', to_mode='conversation', reason='restricted',
+                       tracking_transfer=dict(from_mode='host', to_mode='conversation', from_plan='plan', to_plan='conversation', reason='restricted',
                                               notice='已说明限制', notice_index=1, transfer_index=2,
                                               preserved_state='原目标映射与进度', lossless=True, conflicts=[]))
         result = controller.begin_execution(current, old)
         self.assertTrue(result['ok'], result)
         self.assertNotEqual(result['execution_receipt'], old['execution_receipt'])
         installed = dict(current, execution_begun=True, execution_receipt=result['execution_receipt'])
-        reused = dict(current, goal_tracking_mode='plan', execution_reset_source='切换计划')
+        reused = dict(current, plan_tracking_mode='plan', execution_reset_source='切换计划')
         tracking_fixture(reused)
         self.assertFalse(controller.begin_execution(reused, installed)['ok'])
-        reused['tracking_transfer'] = dict(current['tracking_transfer'], from_mode='conversation', to_mode='plan')
+        reused['tracking_transfer'] = dict(current['tracking_transfer'], from_mode='conversation', from_plan='conversation', to_plan='plan')
         self.assertFalse(controller.begin_execution(reused, installed)['ok'])
         reused['tracking_transfer']['notice'] = '新通知'
         self.assertTrue(controller.begin_execution(reused, installed)['ok'])

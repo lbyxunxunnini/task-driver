@@ -16,7 +16,7 @@ SKILL.md 各环节引用的展示模板，集中维护于此。
 - 临时事项（如有）：原阶段、原状态与下一动作 / 临时请求、来源与状态 / 结果及恢复核对：
 - 四项引证：计划与目标展示 / 计划确认 / 目标确认 / 执行授权（展示和确认必须分别对应实际消息；同轮展示可共用引用）：
 - 执行入口凭据：分析/讨论闭合、编号步骤、`allowed_paths` / `step_actions` / 授权 `source`、实际宿主 ID 与执行中回执，或无损转接记录或用户确认的降级依据；`execution_receipt`：
-- 目标跟踪：`goal_tracking_mode` / `goal_tracking_source` / `goal_tracking_confirmation_source` 或 `tracking_transfer`；`goal_tracking_host_id` + `goal_tracking_host_receipt` + `goal_tracking_host_kind` + `goal_tracking_host_readback`（实际返回的 ID 与正文），与实际读回后的 `host_review`，或 `goals.local_goal_id` + 降级原因、能力证据、逐级 `tracking_checks` 和当前 `tracking_receipt`（见[清单建立与同步](workflow-control.md#清单建立与同步)）：
+- 目标与计划跟踪：`plan_tracking_mode` / `goal_tracking_mode` / `goal_tracking_source` / `goal_tracking_confirmation_source` 或 `tracking_transfer`；`goal_tracking_host_id` + `goal_tracking_host_receipt` + `goal_tracking_host_kind` + `goal_tracking_host_readback`（实际返回的 ID 与正文），与实际读回后的 `host_review`，或 `goals.local_goal_id` + 降级原因、能力证据。两路均需核对 `tracking_checks` 和当前 `tracking_receipt`（见[清单建立与同步](workflow-control.md#清单建立与同步)）：
 - 暂停或等待原因 / 恢复条件 / 恢复后第一步：
 
 ## 讨论图表

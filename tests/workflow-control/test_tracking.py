@@ -13,14 +13,16 @@ import discussion_record as records
 
 def ready(mode):
     s = state(phase='execution', decisions=[], plan={'presented': True, 'evidence': '计划'},
-              goals={'presented': True, 'evidence': '目标'}, goal_tracking_mode=mode,
+              goals={'presented': True, 'evidence': '目标'}, goal_tracking_mode='markdown' if mode == 'markdown' else 'conversation',
+              plan_tracking_mode=mode,
               gates=dict(plan='认可计划', goals='认可目标', execution='执行', subagents='不开启'))
     s['plan']['steps'] = [dict(id='S1', action='导出', status='pending')]
     s['execution_scope']['allowed_actions'] = ['导出']
     s.pop('execution_begun')
     s.pop('execution_receipt')
     s.pop('goal_tracking_confirmation_source')
-    s['tracking_transfer'] = dict(from_mode='host', to_mode=mode, reason='restricted',
+    s['tracking_transfer'] = dict(from_mode='host', to_mode=s['goal_tracking_mode'],
+                                  from_plan='plan', to_plan=mode, reason='restricted',
                                   notice='已说明转接', notice_index=1, transfer_index=2,
                                   preserved_state='原映射和进度', lossless=True, conflicts=[])
     tracking_fixture(s)
@@ -31,7 +33,149 @@ def begin(s):
     return controller.begin_execution(s, before_execution_confirmation(s))
 
 
+def host_ready(mode='plan'):
+    s = ready(mode)
+    s.update(goal_tracking_mode='host', goal_tracking_confirmation_source='用户授权创建',
+             goal_tracking_host_kind='aggregate', goal_tracking_host_id='H1',
+             goal_tracking_host_receipt='创建回执',
+             host_review=dict(result='equivalent', differences='无', conflicts=[], mapping={'H1': ['G1']}),
+             goal_tracking_host_readback=[dict(host_id='H1', objective=controller.host_draft(s)['aggregate'])])
+    if mode == 'plan':
+        del s['tracking_transfer']
+    else:
+        s['tracking_transfer']['to_mode'] = 'host'
+    tracking_fixture(s)
+    return s
+
+
 class TrackingTests(unittest.TestCase):
+    def test_dual_needs_both_receipts_and_actual_success(self):
+        s = host_ready()
+        s['tracking_receipt'].update(tool_receipt={}, success=True)
+        self.assertTrue(begin(s)['ok'], begin(s))
+        for key in ('goal_tracking_host_receipt', 'tracking_receipt', 'plan_tracking_mode'):
+            bad = copy.deepcopy(s)
+            del bad[key]
+            self.assertFalse(begin(bad)['ok'], key)
+        for event in (dict(tool_receipt={}), dict(tool_receipt='{}'),
+                      dict(tool_receipt='失败事件', success=False)):
+            bad = host_ready()
+            bad['tracking_receipt'].update(event)
+            self.assertFalse(begin(bad)['ok'])
+        s['tracking_checks'] = []
+        self.assertFalse(begin(s)['ok'])
+
+    def test_summary_with_native_goal_or_plan_or_both(self):
+        for s in (host_ready(), host_ready('markdown'), ready('markdown')):
+            with self.subTest(goal=s['goal_tracking_mode'], plan=s['plan_tracking_mode']), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp).resolve() / 'task.md'
+                records.initialize(path, dict(task_id='task-a', goal='交付报表', confirmation_source=dict(
+                    question='交付报表？', answer='确认', confirmed_goal='交付报表')))
+                if s['goal_tracking_mode'] == 'markdown':
+                    s.update(plan_tracking_mode='plan')
+                    s['tracking_transfer']['to_plan'] = 'plan'
+                    tracking_fixture(s)
+                elif s['plan_tracking_mode'] == 'plan':
+                    s['tracking_checks'] = []
+                s['tracking_receipt'].update(records.progress(path, dict(record_revision=1, state=s)))
+                self.assertTrue(begin(s)['ok'], begin(s))
+                path.write_text(path.read_text().replace('- [ ] S1', '- [x] S1'))
+                self.assertFalse(begin(s)['ok'])
+
+    def test_plan_only_fallback_preserves_host_authorization(self):
+        old = host_ready()
+        old.update(execution_begun=True, execution_receipt=begin(old)['execution_receipt'])
+        s = host_ready('conversation')
+        s.update(execution_reset_source='计划工具不可用')
+        result = controller.begin_execution(s, old)
+        self.assertTrue(result['ok'], result)
+        del s['goal_tracking_confirmation_source']
+        self.assertFalse(begin(s)['ok'])
+
+    def test_user_deleted_goal_requires_fresh_request(self):
+        s = host_ready()
+        s.update(goal_deleted_source='用户删除')
+        self.assertFalse(begin(s)['ok'])
+        s.update(goal_recreate_source='用户要求重新创建')
+        self.assertTrue(begin(s)['ok'], begin(s))
+        prior = ready('plan')
+        prior.update(goal_deleted_source='用户删除')
+        self.assertTrue(begin(prior)['ok'], begin(prior))
+        bad = copy.deepcopy(prior)
+        del bad['goal_deleted_source']
+        self.assertIn('preserve user deletion across recovery', controller.validate_transition(prior, bad))
+
+    def test_second_deletion_invalidates_old_recreation_even_after_local_resume(self):
+        old = host_ready()
+        old.update(goal_deleted_source='删除1', goal_recreate_source='重建1')
+        old.update(execution_begun=True, execution_receipt=begin(old)['execution_receipt'])
+        local = ready('plan')
+        local.update(goal_deleted_source='删除2', goal_recreate_history=['重建1'], execution_reset_source='转本地')
+        started = controller.begin_execution(local, old)
+        self.assertTrue(started['ok'], started)
+        local.update(execution_begun=True, execution_receipt=started['execution_receipt'])
+        current = host_ready()
+        current.update(goal_deleted_source='删除2', goal_recreate_source='重建1',
+                       goal_recreate_history=['重建1'], execution_reset_source='恢复宿主')
+        self.assertFalse(controller.begin_execution(current, local)['ok'])
+        current.update(goal_recreate_source='重建2')
+        result = controller.begin_execution(current, local)
+        self.assertTrue(result['ok'], result)
+        del current['goal_recreate_history']
+        self.assertFalse(controller.begin_execution(current, local)['ok'])
+
+    def test_legacy_host_adds_plan_with_existing_authorization(self):
+        current = host_ready()
+        old = copy.deepcopy(current)
+        for key in ('plan_tracking_mode', 'tracking_checks', 'tracking_receipt'):
+            del old[key]
+        old.update(execution_begun=True, execution_receipt=controller.execution_receipt(old))
+        self.assertEqual([], controller.validate_previous(old))
+        current.update(execution_reset_source='补充计划')
+        result = controller.begin_execution(current, old)
+        self.assertTrue(result['ok'], result)
+        del old['goals']['local_goal_id']
+        old['execution_receipt'] = controller.execution_receipt(old)
+        result = controller.begin_execution(current, old)
+        self.assertTrue(result['ok'], result)
+        current['goal_tracking_host_receipt'] = '不同目标回执'
+        self.assertFalse(controller.begin_execution(current, old)['ok'])
+
+    def test_legacy_local_transfer_keeps_carrier_or_restores_native_plan(self):
+        for mode in ('conversation', 'markdown'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                current = ready(mode)
+                if mode == 'markdown':
+                    path = Path(tmp).resolve() / 'task.md'
+                    records.initialize(path, dict(task_id='task-a', goal='交付报表', confirmation_source=dict(
+                        question='交付报表？', answer='确认', confirmed_goal='交付报表')))
+                    current['tracking_receipt'].update(records.progress(path, dict(record_revision=1, state=current)))
+                old = copy.deepcopy(current)
+                del old['plan_tracking_mode'], old['tracking_transfer']['from_plan'], old['tracking_transfer']['to_plan']
+                old.update(execution_begun=True, execution_receipt=controller.execution_receipt(old))
+                self.assertEqual([], controller.validate_previous(old))
+                current.update(execution_reset_source='重新核实能力')
+                result = controller.begin_execution(current, old)
+                self.assertTrue(result['ok'], result)
+                current.update(plan_tracking_mode='plan')
+                current['tracking_transfer'].update(from_mode=mode, from_plan=mode, to_plan='plan')
+                tracking_fixture(current)
+                if mode == 'markdown':
+                    current['tracking_receipt'].update(summary=str(path), revision=2)
+                self.assertFalse(controller.begin_execution(current, old)['ok'])
+                current['tracking_transfer'].update(notice='核实计划工具恢复，保留原目标和进度')
+                result = controller.begin_execution(current, old)
+                self.assertTrue(result['ok'], result)
+
+    def test_conversation_goal_requires_message_during_native_plan_updates(self):
+        s = ready('plan')
+        s.update(execution_begun=True, execution_receipt=begin(s)['execution_receipt'])
+        s['plan']['steps'][0]['status'] = 'in_progress'
+        tracking_fixture(s)
+        self.assertEqual([], controller.validate(s))
+        del s['tracking_receipt']['message']
+        self.assertTrue(controller.validate(s))
+
     def test_no_jump_or_backfilled_checks(self):
         for mode in ('plan', 'conversation'):
             s = ready(mode)
@@ -58,10 +202,31 @@ class TrackingTests(unittest.TestCase):
         s['tracking_checks'][2]['index'] = 1
         self.assertFalse(begin(s)['ok'])
 
+    def test_historical_checks_cannot_be_partially_dropped(self):
+        for mode in ('plan', 'conversation'):
+            old = ready(mode)
+            old['goal_tracking_mode'] = mode
+            del old['plan_tracking_mode']
+            old['tracking_transfer'].update(to_mode=mode)
+            for key in ('from_plan', 'to_plan'):
+                del old['tracking_transfer'][key]
+            old['tracking_checks'] = old['tracking_checks'][:1] if mode == 'plan' else old['tracking_checks']
+            old.update(execution_begun=True, execution_receipt=controller.execution_receipt(old))
+            self.assertEqual([], controller.validate_previous(old))
+            for key in ('tracking_receipt', 'tracking_checks'):
+                broken = copy.deepcopy(old)
+                del broken[key]
+                self.assertTrue(controller.validate_previous(broken))
+            old['tracking_transfer']['lossless'] = False
+            self.assertTrue(controller.validate_previous(old))
+
     def test_legacy_receipt_only_valid_as_history(self):
         old = ready('plan')
         old.update(execution_begun=True, execution_receipt=begin(old)['execution_receipt'])
-        del old['tracking_receipt'], old['tracking_checks']
+        del old['tracking_receipt'], old['tracking_checks'], old['plan_tracking_mode']
+        old['goal_tracking_mode'] = 'plan'
+        old['tracking_transfer'].update(to_mode='plan')
+        old['execution_receipt'] = controller.execution_receipt(old)
         self.assertTrue(controller.validate(old))
         self.assertEqual([], controller.validate_previous(old))
         current = ready('conversation')
