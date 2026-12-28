@@ -35,7 +35,7 @@
 - `decision` 必须核实待决项有依据、仍需用户回答且现在能答，尚未被回答、排除或委托。涉及方案取舍时，选项、影响、推荐和理由必须已在正文交付。复核时从正文指出改选另一可行做法会怎样。数值可调整时，说明调高或调低对使用结果的影响。只解释推荐值的好处不能证明已比较。没有真实取舍时不编造备选。问题的影响必须限于一个独立事项。用户指定逐项讨论时，`target_is_current` 必须把待发问题和本轮建议对回用户原话中的当前问题，禁止只和主控拟定的事项编号相互校对；用户已给定的结论、其他事项或额外统一策略不得冒充当前问题。涉及另一事项时，只有正文已说明它为什么是当前事项的必要前提，且确需用户决定，才可标记通过。
 - `plan_transition` 必须按[主控入口](../SKILL.md#接到任务后的第一步)核实没有待决项，并核实正文确实在询问用户是否结束讨论、开始展示正式计划和验收目标。
 - `waived` 必须核实免问来源明确，正文没有仍需用户回答的问题。
-- `tool_wait` 必须核实实际观察支持当前等待，且当前没有可先处理的待决或独立工作。阶段报告只核对本次报告的依赖，后续计划的待决保留。正文说明实际状态与续接点，禁止新增用户问题。复核来源必须引用实际查询或回执，禁止虚构用户暂停来源。
+- `tool_wait` 按[等待交接](workflow-control.md#讨论最终回复)复核当前依赖、实际观察和完整待发正文。
 
 问题交接必须以一个问题结束，禁止在问题后追加选项、补充说明或其他正文。
 
@@ -45,9 +45,9 @@
 
 另填 `requirement_source`（会被该决定影响的已约定结果及其真实出处）、`remaining_choice`（还缺的一项用户决定，沿用现状会妨碍交付或验收的具体位置）。在 `decision_trigger` 填 `kind` 和可定位的 `source`。取值为 `requested_change`（用户明确要求改变该入口的行为）、`conflicting_sources`（两条有效依据对同一入口给出不同结果）或 `unresolved_requirement`（引本期直接条款，并指出缺少此决定会妨碍哪项已约定结果或验收）。条款给出可验收的本期做法时，「待定」字样不能单独作为提问依据。单处概览没写、备选实现缺失或旧清单建议均不足以证明该项待定。冲突型取舍在 `question_basis.decision_trigger.conflict_sources` 填两条直接适用的来源文本。现有行为已实现且本期直接要求确实留开放选择时，在 `question_basis.decision_trigger.open_choice_source` 填可定位的来源文本，标出开放条件，并解释对用户结果的实际影响。对产品的直接观察可以使用 `observed_behavior.evidence:{kind,source}`，kind 为 `tool` 或 `user_record`，保留实际结果和可定位回执。只询问现状的原话、旧助手的建议和相邻入口的描述只能用于调查。旧问题含多个入口时，先核实各入口并在正文说明已定行为，只把当前独立取舍作为最后一问。来源不可访问时写明已查范围和未知，可继续补查时先查。问题被退回之后，取得新的同入口依据才可重新提交同一个取舍。把观察对象换成尚不存在的备选功能，或换一种方式填写理由，不算补证。检查所有选项的前提是否与该入口、状态一致，禁止用旧标签或其他入口的依据证明当前选项。
 
-`reviewer` 必须为 `independent` 或 `main`，`target` 必须与交接类型一致，`source` 必须指向实际复核依据；任何适用检查未通过时禁止将 `status` 填为 `pass`。问题交接必须填写对应的 `decision_id`。使用 `independent` 时还必须填写实际 `review_id` 和 `authorization_source`。缺少独立只读复核能力或授权时，必须用 `main` 并保留自检限制，禁止把主模型自检写成独立复核。实发前按[实际发送核对](workflow-control.md#实际发送核对)检查完整正文和末问，尤其防止将已定结论改成待定。脚本检查字段和状态，复核内容的真实性由实际证据支持。
+复核者身份、复核依据、通过状态和独立复核授权，必须按[讨论最终回复](workflow-control.md#讨论最终回复)登记。实发前按[实际发送核对](workflow-control.md#实际发送核对)检查完整正文和末问，尤其核对已定结论。
 
-必须按交接类型填写检查项。`decision` 使用 `target_is_current`、`source_meaning_preserved`（完整正文中每条现状或已定规则均与其直接来源的入口、状态和结果一致）、`not_already_decided`（用当前有效来源核对该取舍仍无答案，区分规格已定和实现未完成）、`not_delegated`、`answerable_now`、`single_question`、`no_trailing_content`，计划请求仍有缺口时必须另加 `incomplete_plan_delivered`。`plan_transition` 要核对实际收口意图 `transition_intent`，见[讨论收口的复核字段](workflow-control.md#讨论最终回复)。`waived` 使用 `waiver_source_is_explicit`、`no_user_question`、`no_trailing_content`。`tool_wait` 使用 `tool_wait_is_current`、`no_blocking_pending_decisions`、`no_user_question`。
+各交接类型的字段及检查项以[讨论最终回复](workflow-control.md#讨论最终回复)为准。具体语义按本节核对。
 
 用户刚澄清结果或尺度时，必须说明哪些差异不能通过、哪些可以接受；已有明确判据必须直接沿用。用户要求保留且已核实的行为必须沿用，即使新材料未展示；禁止重问该行为或把改变它列为选项。
 
