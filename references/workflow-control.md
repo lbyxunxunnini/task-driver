@@ -251,6 +251,18 @@ python3 /absolute/path/task-driver/scripts/workflow_control.py next \
 1. 顶层 `tracking_checks` 依次列实际未能使用的能力。目标非 host 列 host，计划非 plan 列 plan，任一路使用对话或双原生但不能持久化时再列 markdown。无需降级且已持久化填空数组。用户明确限制某一路时按 restricted 引用原要求，不把缺少授权当作限制。每项填 `mode`、真实操作或约束出处 `source`、具体原因 `reason`、`result:unsupported|restricted|unavailable`、事件序号 `index`。同一份能力清单能证明多项时可同序，但必须分别评估；最后一项早于自动转接通知。Markdown 受限须有实际写入限制或失败依据。可修复错误先处理，缺授权、未知结果不能列作不可用。
 2. 顶层 `tracking_receipt` 填计划载体 `mode`（等于 `plan_tracking_mode`）、实际更新或展示位置 `source`、事件序号 `index` 和核实后的 `readback`。首次回执不得早于转接。同载体进度变化须用严格递增的事件序号及新的实际事件出处，保留原转接顺序和稳定的 `goal_tracking_source`。原载体、授权及结构未变时不重复开工。旧版单路记录如保留有效的结构化开工回执，可按旧格式证明此前进度，不得用它代替本次检查。旧版 host 补齐原生计划和缺失的本地 ID 时保留目标授权和原回执，重新 begin。旧版 markdown、conversation 的原计划载体就是该模式，未换载体时保留原转接记录，按当时来源补齐计划字段。切换时按原实际载体填写 from_plan 并重新告知。旧任务缺证时从实际记录补齐，不能虚构历史，必要时重新检查并同步当前进度。
 
+用户指定原生 Goal 时，从实际消息登记 `native_goal_request_source`，续接保留。原生路径在首次同步 Plan 前登记 `native_goal_handoff`：`query_source`、`query_index`、`query_result: matched | empty`，`action: reuse | create`、`action_source`、`action_index`，`readback_source`、`readback_index` 和 `status: active`。同一次查询已经读回匹配且处于执行中的目标时，复用和读回可引用同一事件。创建必须在查无目标之后，创建后的独立读回必须在 Plan 前。切换时保留失效交接证据到原记录，只把当前路径的有效交接写入当前状态。
+
+提交指定原生 Goal 的交接或新的本地降级回执时，`goal_plan_start` 的 `index` 和 `source` 必须引用本次交接中的首次计划同步，即使它早于 Goal 就绪也须如实登记。发生降级转接时同时保留首次告知的 `notice_index`。转接必须早于首次原生 Plan 同步，两路在同一个本地载体同时建立时可用同一事件。后续 Plan 更新只更新当前 `tracking_receipt`，连续使用同一目标载体时沿用原 `goal_plan_start`，禁止用后来的清单同步覆盖首次事件。
+
+首次或改用本地目标载体，先为 host 检查填 `goal_evidence`，引用实际事件。按原因选择一种形式：
+
+- `kind: discovery` 对应 `unsupported`。`inventory` 和 `inventory_index` 引用按名称、命名空间和 schema 核过的当前实际工具目录。`discovery` 填 `result: no_matching_tool | no_discovery_entry` 及随后独立核实的 `source`、`index`。有延迟加载或专用发现入口时实际尝试，确认不存在该入口时引用实际宿主说明或配置。禁止把一次搜索登记到两处。
+- `kind: operation` 对应 `unavailable | restricted`。填实际失败的 `operation: query | reuse | create`、`receipt`、`operation_index`，再填 `followup` 的 `result: unavailable | restricted`、`source`、`index`，引用随后实际读回、按 schema 恢复或核实其它原生路径的结果。状态未知、已有目标冲突或仍能恢复时暂停。
+- `kind: restriction` 对应 `restricted`。宿主限制须覆盖原生目标管理，填 `authority: host` 和 `scope: native_goal_unavailable`。用户明确排除原生目标时填 `authority: user` 和 `scope: native_goal_disallowed`。`restriction` 引用实际适用的限制。只有单项操作受限时先实际核实其余路径；未获创建授权时单独等待授权。
+
+先传 `task_id`、`goals.local_goal_id`、拟用 `goal_tracking_mode`、实际 `tracking_checks` 和本次预检的 `goal_fallback_check_index` 到 `python3 scripts/workflow_control.py goal-fallback-check --state -`。指定原生载体时同时传 `native_goal_request_source` 和 `goal_fallback_authorization_source`，后者引用用户已有的条件降级许可或本次明确答复。保留实际返回的 `goal_fallback_receipt`；主控仍须回查真实事件和用户许可，才可告知、转接及同步执行计划。新的本地 Goal 跟踪必须把同一回执交给 `begin`。旧任务如持有有效开工回执且目标载体、ID 和实际降级依据沿用，续签兼容旧格式。
+
 将当前状态传给 `python3 scripts/workflow_control.py tracking-draft --state -`。返回 `checklist` 和规范化 `draft`，后者含 `local_goal_id`、按原序的 `steps`（id、action、status 和已有 reason、evidence、meaning_revision）、按目标 ID 索引验收条件的 `targets`。只使用安全证据引用。草稿不证明实际送达。核实真实载体及实际进度后按此结构填 `readback`，不把清单勾选当作目标验收。所有模式开工前都要实际展示完整的 `checklist`，将实发正文填入 `tracking_receipt.message`，回查真实送达位置。任一路使用对话时，后续每次同步也需提供实发正文。各模式另有以下要求。
 
 - `plan` 另填 `tool_receipt`，填实际成功回执文本。工具成功只返回空对象时保留 `tool_receipt: {}` 和 `success: true`，按 source 回查实际提交的完整列表和成功事件。不能独立查询时明确说明，不能将内部快照称作宿主读回。
