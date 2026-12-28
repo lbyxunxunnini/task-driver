@@ -180,7 +180,11 @@ def merge_patch(previous, patch):
     for key, value in patch.items():
         entering_discussion = (key == 'phase' and initialized and previous.get('phase') == 'analysis'
                                and value == 'discussion')
-        if key in forbidden and not entering_discussion:
+        recording_analysis_wait = (key == 'wait_evidence' and initialized
+                                   and previous.get('phase') == 'analysis'
+                                   and patch.get('phase', 'analysis') == 'analysis'
+                                   and patch.get('status') == 'wait_user')
+        if key in forbidden and not (entering_discussion or recording_analysis_wait):
             raise ValueError('discussion renderer cannot change this boundary: ' + key)
         report_field = key.removesuffix('_ref') if key.endswith('_source_ref') else key
         if report_field in REPORT_FIELDS:
@@ -900,6 +904,21 @@ def prepare(project, summary, request):
     if issues:
         raise ValueError(json.dumps(issues, ensure_ascii=False))
     routed = workflow.route(state)
+    if 'task_intake' in state and previous['phase'] == state['phase'] == 'analysis':
+        if routed['action'] not in ('continue_analysis', 'wait_user', 'paused'):
+            raise ValueError('use the existing workflow for this analysis action: ' + routed['action'])
+        if state.get('status') == 'wait_user' and routed.get('action') == 'wait_user':
+            choice = state.get('analysis_collaboration', {})
+            if choice.get('question') != state.get('wait_evidence'):
+                raise ValueError('save the actual analysis collaboration question and wait evidence')
+        record['record_revision'] = expected + 1
+        text, _ = render(record, state, 'intake', None, sources)
+        data = text.encode('utf-8')
+        if b'\r\n' in original_bytes and b'\n' not in original_bytes.replace(b'\r\n', b''):
+            data = data.replace(b'\n', b'\r\n')
+        saved = atomic_write(summary, data, expected, record['record_revision'])
+        return {'ok': True, **routed, 'record_revision': record['record_revision'],
+                'state': state, 'summary_readback': saved.decode('utf-8').split(START, 1)[0].rstrip()}
     if routed['action'] == 'check_coverage':
         return {'ok': True, 'saved': False, 'coverage_scope_ref': workflow.discussion_scope(state),
                 **routed, 'instruction': workflow.GUIDANCE['check_coverage']}

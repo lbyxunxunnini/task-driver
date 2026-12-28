@@ -137,6 +137,7 @@ PY
 )
 check_links "$ROOT_DIR" source
 if [[ -n "$package_dir" ]]; then
+  [[ -s "$package_dir/references/codex-entry.md" ]] || fail "missing Codex project entry"
   check_links "$package_dir" package
 fi
 

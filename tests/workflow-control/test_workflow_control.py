@@ -1099,6 +1099,148 @@ class ControlTests(unittest.TestCase):
         reviewed['semantic_review']['checks']['single_question'] = True
         self.assertEqual([], discussion_errors(checkpoint, '请在 A 和 B 之间选一个。', reviewed))
 
+    def test_analysis_collaboration_routes_after_goal_consent(self):
+        goal = '核对多个入口的行为'
+        first = controller.intake({'goal': goal})
+        self.assertNotIn('state', first)
+        initial = controller.intake(dict(goal=goal, confirmation_source=dict(
+            question=first['question'], answer='对', confirmed_goal=goal)))['state']
+        self.assertEqual('assess', controller.route(initial)['analysis_mode'])
+        for capability in ('swarm', 'subagents', 'none'):
+            choice = dict(complex=True, reason='入口间相互影响', capability=capability, decision='pending')
+            current = dict(initial, analysis_collaboration=choice)
+            self.assertEqual('solo' if capability == 'none' else 'ask',
+                             controller.route(current)['analysis_mode'])
+            for decision in ('enabled', 'disabled'):
+                reply = dict(choice, decision=decision, goal=goal, source='用户第3条', question='是否开启协作？')
+                routed = controller.route(dict(current, analysis_collaboration=reply))
+                if capability == 'none':
+                    self.assertEqual('repair_state', routed['action'])
+                else:
+                    self.assertEqual(capability if decision == 'enabled' else 'solo', routed['analysis_mode'])
+            simple = dict(current, analysis_collaboration=dict(choice, complex=False))
+            self.assertEqual('solo', controller.route(simple)['analysis_mode'])
+        self.assertIsNone(initial['gates']['subagents'])
+
+    def test_analysis_collaboration_rejects_missing_evidence_and_respects_wait(self):
+        choice = dict(complex=True, reason='多个依赖', capability='subagents', decision='pending')
+        current = state(phase='analysis', analysis_collaboration=choice,
+                        task_intake=dict(goal='核对依赖', confirmation_source='已认可'))
+        for updates in (dict(complex=1), dict(capability='unknown'), dict(decision='enabled'),
+                        dict(decision='enabled', source='回复'), dict(decision='disabled')):
+            invalid = dict(current, analysis_collaboration=dict(choice, **updates))
+            self.assertEqual('repair_state', controller.route(invalid)['action'])
+        waiting = dict(current, status='wait_user', wait_reason='等待选择', wait_evidence='是否开启协作？')
+        self.assertEqual('wait_user', controller.route(waiting)['action'])
+        self.assertEqual('paused', controller.route(dict(waiting, status='paused'))['action'])
+        self.assertEqual('repair_state', controller.route(dict(current, phase='discussion'))['action'])
+        current.pop('task_intake')
+        self.assertEqual('repair_state', controller.route(current)['action'])
+
+    def test_analysis_consent_requires_corresponding_wait_and_preserves_scope(self):
+        def check_next(**payload):
+            result = subprocess.run([sys.executable, str(SCRIPT), 'next', '--state', '-'],
+                                    input=json.dumps(payload), capture_output=True, text=True)
+            return json.loads(result.stdout)
+
+        goal = '核对多个入口的行为'
+        initial = controller.intake(dict(goal=goal, confirmation_source=dict(
+            question='要核对多个入口的行为吗？', answer='用户第2条：对。', confirmed_goal=goal)))['state']
+        assessment = dict(complex=True, reason='入口相互影响', capability='subagents', decision='pending')
+        assessed = dict(initial, analysis_collaboration=assessment)
+        question = '助手第3条：是否使用普通子代理分析？'
+        waiting = dict(assessed, analysis_collaboration=dict(assessment, question=question),
+                       status='wait_user', wait_reason='等待协作选择', wait_evidence=question)
+        approved = dict(assessed, analysis_collaboration=dict(
+            assessment, question=question, decision='enabled', source='用户第4条：同意', goal=goal))
+        self.assertEqual([], controller.validate_transition(assessed, waiting))
+        self.assertEqual([], controller.validate_transition(waiting, approved))
+        self.assertEqual([], controller.validate_transition(approved, dict(approved, next_action='交叉核对')))
+        self.assertEqual('subagents', check_next(previous=waiting, state=approved)['analysis_mode'])
+        self.assertEqual('repair_state', check_next(state=approved)['action'])
+        for old, new in (
+            (assessed, approved),
+            (dict(waiting, analysis_collaboration=assessment), approved),
+            (waiting, dict(approved, goal='另一个目标', analysis_collaboration=dict(
+                approved['analysis_collaboration'], goal='另一个目标'))),
+            (waiting, dict(approved, goal_revision='用户第5条', analysis_collaboration=dict(
+                approved['analysis_collaboration'], goal_revision='用户第5条'))),
+            (waiting, dict(approved, analysis_collaboration=dict(approved['analysis_collaboration'], capability='swarm'))),
+            (waiting, dict(approved, analysis_collaboration=dict(approved['analysis_collaboration'], question='另一个问题'))),
+            (waiting, dict(approved, analysis_collaboration=dict(approved['analysis_collaboration'], source='用户第2条'))),
+        ):
+            self.assertIn('analysis collaboration answer requires the matching prior wait for this goal and mode',
+                          controller.validate_transition(old, new))
+        declined = dict(assessed, analysis_collaboration=dict(approved['analysis_collaboration'], decision='disabled'))
+        self.assertEqual('solo', check_next(previous=waiting, state=declined)['analysis_mode'])
+        handoff = dict(declined, phase='discussion')
+        self.assertEqual([], controller.validate(handoff) + controller.validate_transition(declined, handoff))
+        self.assertFalse(any(handoff['gates'].values()))
+        self.assertTrue(controller.validate_transition(assessed, handoff))
+        self.assertTrue(controller.validate_transition(waiting, handoff))
+        missing = dict(initial, phase='discussion')
+        self.assertIn('discussion requires the recorded analysis collaboration assessment', controller.validate(missing))
+        self.assertTrue(controller.validate_transition(initial, missing))
+        without_marker = dict(handoff, task_intake={'goal': goal, 'confirmation_source': '用户第2条：对。'})
+        self.assertIn('retain the requirement to assess analysis collaboration',
+                      controller.validate_transition(declined, without_marker))
+        self.assertEqual([], controller.validate(without_marker))
+
+    def test_intake_rechecks_do_not_create_a_task_or_accept_agent_consensus(self):
+        for request, action in [({}, 'ask_goal'), ({'goal': '离线核对库存'}, 'confirm_understanding'),
+                                ({}, 'ask_goal'), ({'goal': '当班核对未归还物品'}, 'confirm_understanding')]:
+            result = controller.intake(request)
+            self.assertEqual(action, result['action'])
+            self.assertNotIn('state', result)
+            self.assertNotIn('task_tree', result)
+        with self.assertRaises(ValueError):
+            controller.intake({'goal': '当班核对未归还物品', 'agent_consensus': True})
+        with self.assertRaises(ValueError):
+            controller.intake({'decisions': [], 'decision_groups': []})
+
+    def test_intake_evidence_does_not_become_a_requirement(self):
+        goal = '能离线查询未归还的物品'
+        note = '样本无法说明全部情况。'
+        result = controller.intake(dict(goal=goal, evidence_note=note))
+        question = result['question']
+        self.assertEqual(note + controller.intake(dict(goal=goal))['question'], question)
+        self.assertNotIn('state', result)
+        source = dict(question=question, answer='对', confirmed_goal=goal)
+        actual = controller.intake(dict(goal=goal, confirmation_source=source))['state']
+        self.assertEqual(goal, actual['goal'])
+        self.assertEqual(question, actual['task_intake']['confirmation_question'])
+        for invalid in ({'evidence_note': note}, dict(goal=goal, evidence_note=' ')):
+            with self.assertRaises(ValueError):
+                controller.intake(invalid)
+
+    def test_rejected_goal_then_clarification_needs_new_confirmation(self):
+        old = '明确现场操作需求'
+        first = controller.intake(dict(goal=old))
+        rejected = dict(question=first['question'], answer='不对，用途另有安排。')
+        self.assertNotIn('state', controller.intake(dict(goal=old, confirmation_source=rejected)))
+        clarify = controller.intake(dict(clarification_question='这次要用来做什么？'))
+        self.assertEqual('ask_goal', clarify['action'])
+        self.assertNotIn('state', clarify)
+        new = '为新员工培训准备一页摘要'
+        ask = controller.intake(dict(goal=new))
+        self.assertEqual('confirm_understanding', ask['action'])
+        self.assertNotIn('state', ask)
+        source = dict(question=ask['question'], answer='是的', confirmed_goal=new)
+        record = controller.intake(dict(goal=new, confirmation_source=source))
+        self.assertEqual(new, record['state']['goal'])
+
+    def test_intake_clarification_is_not_confirmation(self):
+        question = '这次要解决现场操作问题，还是为培训准备材料？'
+        result = controller.intake({'clarification_question': question})
+        self.assertEqual('ask_goal', result['action'])
+        self.assertEqual(question, result['question'])
+        self.assertNotIn('state', result)
+        for extra in ({'goal': '制作材料'}, {'confirmation_source': {}},
+                      {'decisions': []}, {'clarification_question': '  '},
+                      {'clarification_question': False}):
+            with self.assertRaises(ValueError):
+                controller.intake(dict({'clarification_question': question}, **extra))
+
     def test_intake_cli_routes_before_analysis_without_discussion_state(self):
         goal = '导出可阅读的报告'
         question = f'我理解你的目标是「{goal}」，对吗？'
@@ -1153,6 +1295,15 @@ class ControlTests(unittest.TestCase):
         before = state(status='wait_user', wait_reason='等待重进规则', wait_evidence='助手第 4 条', wait_decision_id='D8',
                        plan_requested=False,
                        decisions=[{'id': 'D8', 'subject': '重进规则', 'status': 'pending', 'question': question}])
+        prior = dict(before, status='continue')
+        for key in ('wait_reason', 'wait_evidence', 'wait_decision_id'):
+            prior.pop(key)
+        incomplete = dict(before)
+        incomplete.pop('wait_decision_id')
+        issue = 'new discussion decision wait requires wait_decision_id'
+        self.assertIn(issue, controller.validate_transition(prior, incomplete))
+        self.assertNotIn(issue, controller.validate_transition(prior, before))
+        self.assertNotIn(issue, controller.validate_transition(incomplete, incomplete))
         answered = dict(before, decisions=[dict(before['decisions'][0], status='decided',
                                                 value='有草稿先弹窗', source='用户确认有草稿先弹窗')])
         error = 'discussion wait is obsolete: update the next action from the resolved decision'
@@ -1163,6 +1314,73 @@ class ControlTests(unittest.TestCase):
         self.assertEqual('check_coverage', controller.route(active)['action'])
         self.assertEqual('request_plan_transition', controller.route(reviewed_coverage(active))['action'])
         self.assertEqual('paused', controller.route(dict(active, status='paused'))['action'])
+
+    def test_two_sentence_confirmation_preserves_record(self):
+        goal = '值班员能离线查到未归还器材。交班时还要能打印签收单。'
+        question = controller.intake({'goal': goal})['question']
+        self.assertEqual('我理解你的目标是「值班员能离线查到未归还器材。交班时还要能打印签收单」，对吗？', question)
+        source = dict(question=question, confirmed_goal=goal, answer='对')
+        self.assertEqual(goal, controller.intake(dict(goal=goal, confirmation_source=source))['state']['goal'])
+
+    def test_authorization_wait_cannot_replace_review_or_reuse_obsolete_question(self):
+        gates = dict.fromkeys(controller.GATES)
+        gates.update(plan='确认计划', goals='确认目标')
+        waiting = state(phase='planning', decisions=[], plan_requested=False, gates=gates,
+                        plan={'presented': True, 'evidence': '旧计划'}, goals={'presented': True, 'evidence': '旧目标'},
+                        status='wait_user', wait_reason='等待授权', wait_evidence='已问是否开工及复核')
+        route = controller.route(waiting)
+        self.assertEqual('wait_user', route['action'])
+        self.assertTrue(controller.validate_plan_final(waiting, '准备好了。', {}, route))
+        self.assertEqual([], controller.validate_transition(waiting, waiting))
+        partial = dict(waiting, gates=dict(gates, execution='开始'))
+        self.assertTrue(controller.validate_transition(waiting, partial))
+        before = dict(waiting, gates=dict.fromkeys(controller.GATES))
+        complete = dict(waiting, gates=dict(gates, execution='开始', subagents='开启复核'))
+        for old, new in ((before, waiting), (waiting, complete), (partial, complete)):
+            self.assertTrue(controller.validate_transition(old, new))
+            self.assertEqual([], controller.validate_transition(old, dict(new, wait_evidence='新的独立问题')))
+        self.assertEqual([], controller.validate_transition(complete, complete))
+        renewed = dict(partial, wait_evidence='已补问是否复核')
+        self.assertEqual([], controller.validate_transition(waiting, renewed))
+        interrupted = dict(waiting, interruptions=[interruption()])
+        self.assertEqual([], controller.validate_transition(waiting, interrupted))
+        changed = dict(interrupted, gates=complete['gates'])
+        self.assertTrue(controller.validate_transition(waiting, changed))
+        self.assertTrue(controller.validate_transition(interrupted, changed))
+        restricted = dict(waiting, scope_limited=True)
+        self.assertTrue(controller.validate_transition(restricted, complete))
+        self.assertEqual([], controller.validate_transition(restricted, waiting))
+        answered_limited = dict(complete, scope_limited=True)
+        self.assertTrue(controller.validate_transition(restricted, answered_limited))
+        self.assertEqual([], controller.validate_transition(restricted, restricted))
+        self.assertEqual([], controller.validate_transition(
+            restricted, dict(answered_limited, wait_evidence='另一个问题')))
+        old = dict(waiting)
+        del old['gates']
+        process = subprocess.run([sys.executable, str(SCRIPT), 'next', '--json',
+                                  json.dumps({'previous': old, 'state': complete})], capture_output=True, text=True)
+        self.assertIn('authorization wait requires a valid previous task state', json.loads(process.stdout)['errors'])
+        for snapshot in (waiting, partial, complete):
+            for mode in ('check', 'next', 'final'):
+                payload = {'state': snapshot, 'draft_reply': '准备好了。'} if mode == 'final' else snapshot
+                process = subprocess.run([sys.executable, str(SCRIPT), mode, '--json', json.dumps(payload)],
+                                         capture_output=True, text=True)
+                self.assertNotEqual(0, process.returncode)
+                self.assertIn('authorization wait requires the previous task state', json.loads(process.stdout)['errors'])
+        for flag in ('scope_limited', 'local_only', 'read_only'):
+            limited = dict(waiting, **{flag: True})
+            self.assertIsNone(controller.pending_authorizations(limited))
+            self.assertEqual([], controller.validate_plan_final(limited, '维持原范围', {}, route))
+
+    def test_pause_guidance_only_for_uninterrupted_discussion(self):
+        paused = state(status='paused', wait_reason='用户暂停原任务')
+        for snapshot, expected in [(paused, True), (dict(paused, interruptions=[interruption()]), False),
+                                   (dict(paused, phase='analysis'), False)]:
+            output = subprocess.run([sys.executable, str(SCRIPT), 'next', '--json', json.dumps(snapshot)],
+                                    capture_output=True, text=True)
+            reply = json.loads(output.stdout)
+            self.assertEqual('paused', reply['action'])
+            self.assertEqual(expected, 'waived' in reply.get('instruction', ''), reply)
 
     def test_authorization_handoff_checks_real_missing_gates_without_overriding_revision(self):
         gates = dict.fromkeys(controller.GATES, None)
@@ -1242,6 +1460,7 @@ class ControlTests(unittest.TestCase):
             'question': f'我理解你的目标是「{goal}」，对吗？', 'answer': '对。', 'confirmed_goal': goal}})['state']
         question = '报告导出后保留几天？'
         row = {'id': 'D1', 'status': 'pending', 'subject': '保留期限', 'question': question}
+        previous['analysis_collaboration'] = dict(complex=False, reason='仅一个决策', capability='none', decision='pending')
         current = dict(previous, phase='discussion', coverage_checked=True, decisions=[row])
         payload = {'state': current, 'draft_reply': question, 'discussion_handoff': handoff('decision', 'D1'),
                    'discussion_record': {'read_only_source': '用户明确禁止写入'}}
@@ -1449,6 +1668,14 @@ class ControlTests(unittest.TestCase):
             run(final, False)
             payload['discussion_record'] = READ_ONLY_RECORD
             run(final, True)
+
+    def test_missing_record_explains_both_paths_without_waiving_review(self):
+        with self.assertRaisesRegex(ValueError, 'read_only_source'):
+            controller.check_final_record(None)
+        for record in ({}, {'read_only_source': ''}, dict(READ_ONLY_RECORD, summary='old.md')):
+            with self.subTest(record=record), self.assertRaises(ValueError):
+                controller.check_final_record(record)
+        controller.check_final_record(READ_ONLY_RECORD)
 
     def test_final_returns_requested_ranges_from_the_same_summary_read(self):
         from unittest.mock import patch
@@ -2470,6 +2697,9 @@ class ControlTests(unittest.TestCase):
         checked = json.loads(p.stdout)
         self.assertTrue(checked['ok'])
         self.assertEqual(valid['draft_reply'], checked['draft_reply'])
+        self.assertIn('实发后', checked['instruction'])
+        self.assertNotIn('wait_evidence', checked)
+        self.assertNotIn('state', checked)
         review = valid['discussion_handoff']['semantic_review']
         del review['checks']['source_meaning_preserved']
         p = subprocess.run([sys.executable, str(SCRIPT), 'final', '--json', json.dumps(final_payload(valid))],
@@ -4414,6 +4644,16 @@ class ControlTests(unittest.TestCase):
         still_limited = dict(current, scope_limited=True, scope_limited_source='用户说只看计划')
         denied = controller.begin_execution(still_limited, shown)
         self.assertIn('begin is blocked by the current scope limit', denied['errors'])
+        readonly = controller.begin_execution(dict(current, read_only=True), shown)
+        self.assertFalse(readonly['ok'], readonly)
+        self.assertNotIn('execution_receipt', readonly)
+        self.assertTrue(controller.begin_execution(dict(current, read_only=False), shown)['ok'])
+        for key in ('gates', 'status', 'decisions', 'next_action', 'coverage_checked'):
+            incomplete = copy.deepcopy(shown)
+            incomplete.pop(key)
+            denied = controller.begin_execution(current, incomplete)
+            self.assertFalse(denied['ok'], key)
+            self.assertNotIn('execution_receipt', denied)
         presented_as_confirmation = copy.deepcopy(current)
         presented_as_confirmation['gates']['execution'] = shown['plan']['presentation_id']
         denied = controller.begin_execution(presented_as_confirmation, shown)
@@ -4826,6 +5066,32 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
         self.assertFalse(controller.recover_receipt(dict(old, authorization_evidence={}), proof)['ok'])
         self.assertFalse(controller.recover_receipt(original, proof)['ok'])
 
+    def test_restricted_local_check_does_not_offer_a_business_step(self):
+        active = dict(self.execution(), local_only=True, local_only_source='只核对已交证据',
+                      read_only=True, next_action='推进原步骤')
+        self.assertEqual('repair_state', controller.route(active)['action'])
+        active['local_only_read_only'] = True
+        result = controller.route(active)
+        self.assertEqual('continue_local', result['action'])
+        self.assertNotEqual(active['next_action'], result['next_action'])
+        self.assertEqual('repair_state', controller.route(dict(active, local_only_source=''))['action'])
+
+    def test_limits_block_receipt_reuse_and_malformed_flags(self):
+        for step_status, expected in [('pending', 'start_step'), ('in_progress', 'continue_step')]:
+            active = self.execution()
+            active['plan']['steps'][0]['status'] = step_status
+            tracking_fixture(active)
+            for key in ('read_only', 'scope_limited', 'local_only_read_only'):
+                with self.subTest(step=step_status, key=key):
+                    self.assertEqual(expected, controller.route(dict(active, **{key: False}))['action'])
+                    self.assertEqual('repair_state', controller.route(dict(active, **{key: True}))['action'])
+                    for invalid in (1, 0, 'true', 'false', None):
+                        bad = dict(active, **{key: invalid})
+                        self.assertIn(key + ' must be boolean', controller.validate(bad))
+                        self.assertFalse(controller.independent_action_allowed(dict(
+                            bad, status='blocked', independent_action='第一步',
+                            independent_step_id='S1', independent_action_reviewed=True)))
+
     def test_blocked_execution_can_only_offer_the_current_ready_step(self):
         previous = self.execution()
         previous['plan']['steps'][0] = {'id': 'S1', 'action': '第一步', 'status': 'in_progress'}
@@ -4841,6 +5107,17 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
         self.assertEqual(0, code, result)
         self.assertEqual('continue_local', result['action'])
         self.assertEqual('第一步', result['next_action'])
+
+        for flag in ('read_only', 'scope_limited'):
+            limited = dict(blocked, **{flag: True})
+            code, result = self.cli('next', {'previous': previous, 'state': limited})
+            self.assertEqual(0, code, result)
+            self.assertEqual('blocked', result['action'])
+            limited.update(independent_action='查询进度', independent_action_read_only=True,
+                           read_only_scope={'source': '允许查进度', 'allowed_actions': ['查询进度']})
+            code, result = self.cli('next', {'previous': previous, 'state': limited})
+            self.assertEqual(0, code, result)
+            self.assertEqual('continue_local', result['action'])
 
         blocked['operations'] = [dict(id='op1', reference='原写入作业', status='unknown',
                                       side_effect=True, blocks_next=True)]

@@ -131,6 +131,13 @@ flowchart TD
                 'discussion_report_ref': '用户第3条', 'discussion_report_result': result_text,
             },
         }
+        with self.assertRaisesRegex(ValueError, 'analysis collaboration assessment'):
+            record.prepare(self.root, summary, request)
+        assessed = record.prepare(self.root, summary, dict(
+            record_revision=initial['record_revision'],
+            turn=dict(id='用户第2条', answer='对。'),
+            patch=dict(analysis_collaboration=dict(complex=False, reason='单一归档路径', capability='none', decision='pending'))))
+        request['record_revision'] = assessed['record_revision']
         preview = record.prepare(self.root, summary, request)
         self.assertEqual('discussion_report', preview['kind'])
         self.assertIn('当前动作：交付归档梳理', preview['summary_readback'])
@@ -228,9 +235,13 @@ flowchart TD
                        patch=dict(phase='discussion', analysis_complete=True, analysis_evidence='已核对现有导出文档',
                                   coverage_checked=True, next_action='准备讨论剩余选择', decisions=[
                                       dict(id='B4a', status='decided', value='沿用 PDF', source='项目导出规范')]))
+        assessed = record.prepare(self.root, summary, dict(
+            record_revision=result['record_revision'], turn=request['turn'],
+            patch=dict(analysis_collaboration=dict(complex=False, reason='同一导出流程', capability='none', decision='pending'))))
+        request['record_revision'] = assessed['record_revision']
         with self.assertRaisesRegex(ValueError, 'current priority.*B4b'):
             record.prepare(self.root, summary, {**request, 'decision_id': 'B5a'})
-        self.assertEqual(result['record_revision'], record.read_revision(summary))
+        self.assertEqual(assessed['record_revision'], record.read_revision(summary))
         prepared = record.prepare(self.root, summary, request)
         self.assertEqual('B4b', prepared['decision_id'])
         self.assertTrue(prepared['draft_reply'].endswith('保留几天？'))

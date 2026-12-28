@@ -49,7 +49,7 @@ GUIDANCE = {
         '即使用户已经给出完整方案、要求直接执行或要求展示计划，也必须完成这次收口问答。'
     ),
     'resolve_pending': (
-        '处理仍有影响的待决项时，必须先调查可查事实，在委托范围内自行决定，其余与用户讨论。'
+        '先查可查事实，在委托范围内自行决定。只有用户掌握的事实可直接问。真实取舍要比较可行选项及各自影响，再给推荐和理由。数值可调时也要说明不同取值的后果，不能只解释推荐值的好处。可自由填写的值在正文开放提问，示例值不构成限定选项。真实方案选择才按适配规则展示，正文和选择器保持同序。'
         '旧待决清单的问法和建议只作线索；“继续”或确认其他细节不表示认可旧建议。先按入口、动作、状态拆分旧问题。'
         '按实际动作在项目资料内定位所有直接匹配的条款，读到结果判据，并沿同一入口查实际实现。已有明确结果的子项保留为正文前提。'
         '把已确定的规格与实现进度分开。现行条款已规定某阶段的结果或参数时，沿用该规定；旧清单说待定、对应阶段还没实现，均不是再问该结果的依据。'
@@ -60,7 +60,7 @@ GUIDANCE = {
         '转到下一组前，用上一次 next 实际检查的状态作 previous。保留原组待决项编号和剩余取舍；有取消或拆分时，用实际依据说明原项的去向。'
         '仍有必须由用户决定的待决项时，必须完成 semantic_review，并以一个当前的具体问题结束最终回复。'
         '收到答复只更新其实际覆盖范围。没有下一问时从原始目标复盘所有重要结果及关键事实，再按新路由行动。'
-        '禁止重问已决事项、编造问题或在仍有待决项时请求结束讨论。'
+        '禁止重问已决事项、编造问题或在仍有待决项时请求结束讨论。下轮若只暂停讨论，保留原待决和标题，停止业务推进，按暂停规则完成免问检查。'
     ),
     'check_coverage': ('从原始目标和最新完整要求逐项核对做法、验法、关键例外与实际来源。必须实际补查影响方案的事实。'
                        '确需用户决定的取舍登记为待决。只有复盘通过才提交 discussion_coverage 和 coverage_checked:true。'),
@@ -94,7 +94,7 @@ GUIDANCE = {
     'continue_step': '必须继续当前进行中的编号步骤。进入下一步前必须完成该步骤并核对证据。',
     'step_blocked': '当前步骤受阻。必须先说明已完成部分、失败原因和是否影响后续步骤。禁止跳过该步骤。',
     'steps_complete': '所有编号步骤已完成。必须进入验证与审查，按实际填写 execution_occurred，禁止继续做未列入计划的新业务动作。',
-    'continue_analysis': ('继续补充事实、核对范围和发现真取舍。在适用授权与宿主能力内，优先评估能独立产出有效证据的只读调查分工。'
+    'continue_analysis': ('继续补充事实、核对范围和发现真取舍。先核对协作选择，未获同意禁止启动分析代理。'
                           '复杂任务可安排独立的讨论审查员。禁止在分析阶段开始实施或写入业务文件。'),
 }
 USER_REQUESTED_COMPLETION_GUIDANCE = (
@@ -1055,6 +1055,18 @@ def validate_goal_tracking(s, allow_superseded=False, established=True, historic
     return errors
 
 
+def pending_authorizations(state, *, include_limited=False):
+    """Return missing choices, or None outside an active authorization handoff."""
+    if (state.get('phase') not in ('planning', 'goals')
+            or (not include_limited and any(state.get(key) for key in ('scope_limited', 'local_only', 'local_only_read_only', 'read_only')))
+            or not all(isinstance(state.get(key), dict) for key in ('plan', 'goals', 'gates'))):
+        return None
+    gates = state['gates']
+    if all(state[key].get('presented') is True and gates.get(key) for key in ('plan', 'goals')):
+        return tuple(key for key in AUTHORIZATION_GATES if not gates.get(key))
+    return None
+
+
 def authorization_options(state, missing):
     if 'execution' not in missing:
         return ['开启独立复审', '不开启独立复审'] if 'subagents' in missing else []
@@ -1079,9 +1091,21 @@ def accepting_superseded(s):
                  (s.get('phase') in ('verification', 'review') and s.get('read_only') is True)))
 
 
+EXECUTION_LIMITS = ('scope_limited', 'local_only_read_only', 'read_only')
+
+
+def execution_restricted(s):
+    return any(s.get(key, False) is not False for key in EXECUTION_LIMITS)
+
+
 def validate_execution_entry(s):
     """Require explicit closure and a bounded mutation scope before execution."""
     errors = []
+    local_check = (s.get('local_only') is True and s.get('local_only_read_only') is True
+                   and nonempty_text(s.get('local_only_source')) and s.get('execution_begun') is True)
+    if (s.get('phase') == 'execution' and execution_restricted(s)
+            and s.get('status') == 'continue' and not local_check):
+        errors.append('current scope limit blocks execution steps')
     if s.get('analysis_complete') is not True:
         errors.append('analysis_complete must be true before execution')
     if not isinstance(s.get('analysis_evidence'), str) or not s['analysis_evidence'].strip():
@@ -1237,7 +1261,7 @@ def independent_action_allowed(s):
             bool(allowed_actions) and s.get('independent_action_reviewed') is True
         )
     if (s.get('status') != 'blocked' or s.get('phase') != 'execution'
-            or s.get('scope_limited') or s.get('local_only_read_only')):
+            or execution_restricted(s)):
         return False
     if not (
         s.get('analysis_complete') is True and
@@ -1277,6 +1301,109 @@ def goal_scope_requires_previous(s):
         return False
     return s.get('status') == 'complete' or s.get('phase') in ('execution', 'verification', 'review')
 
+
+
+def analysis_intake(state):
+    intake = state.get('task_intake')
+    return intake if isinstance(intake, dict) else {}
+
+
+def requires_analysis_choice(state):
+    return analysis_intake(state).get('collaboration_required') is True
+
+
+def analysis_choice_scope(state, choice):
+    return (state.get('goal', analysis_intake(state).get('goal')),
+            state.get('goal_revision'), choice['capability'])
+
+
+def analysis_mode(state):
+    """Route a model-assessed goal using structured evidence, not user prose."""
+    if 'analysis_collaboration' not in state:
+        return 'assess'
+    choice = state['analysis_collaboration']
+    if (not isinstance(choice, dict) or not isinstance(choice.get('complex'), bool)
+            or not nonempty_text(choice.get('reason'))
+            or choice.get('capability') not in ('swarm', 'subagents', 'none')
+            or choice.get('decision') not in ('pending', 'enabled', 'disabled')):
+        raise ValueError('analysis_collaboration requires complex, reason, capability and decision')
+    decision = choice['decision']
+    active = state.get('phase') == 'analysis'
+    needs_choice = choice['complex'] and choice['capability'] != 'none'
+    if decision != 'pending' and not nonempty_text(choice.get('source')):
+        raise ValueError('analysis collaboration decision requires a user source')
+    if (active or requires_analysis_choice(state)) and decision != 'pending':
+        if not needs_choice or not nonempty_text(choice.get('question')) or not nonempty_text(choice.get('goal')):
+            raise ValueError('analysis collaboration answer requires the actual permission question, goal and mode')
+        if active:
+            goal, revision, _ = analysis_choice_scope(state, choice)
+            if choice['goal'] != goal or choice.get('goal_revision') != revision:
+                raise ValueError('analysis collaboration answer must match the current goal and revision')
+    if not needs_choice:
+        return 'solo'
+    if not analysis_intake(state):
+        raise ValueError('recover confirmed task_intake before collaborative analysis')
+    if decision == 'disabled':
+        return 'solo'
+    return 'ask' if decision == 'pending' else choice['capability']
+
+
+def validate_analysis_transition(previous, current):
+    """Bind a fresh reply to the actual preceding analysis wait, or reuse its exact record."""
+    old = previous.get('analysis_collaboration')
+    new = current.get('analysis_collaboration')
+    in_analysis = current.get('phase') == 'analysis'
+    if requires_analysis_choice(previous) and not requires_analysis_choice(current):
+        return ['retain the requirement to assess analysis collaboration']
+    if requires_analysis_choice(current) and previous.get('phase') == 'analysis' and not in_analysis:
+        if (previous.get('status') != 'continue' or not isinstance(old, dict)
+                or new != old or validate(previous)):
+            return ['enter discussion from a checked analysis state with its collaboration assessment']
+        if analysis_mode(previous) in ('assess', 'ask'):
+            return ['resolve analysis collaboration before leaving analysis']
+        if analysis_choice_scope(previous, old) != analysis_choice_scope(current, new):
+            return ['reassess collaboration after changing the confirmed goal']
+    if (in_analysis and current.get('status') == 'wait_user' and isinstance(new, dict)
+            and new.get('decision') == 'pending' and new.get('complex') is True
+            and new.get('capability') in ('swarm', 'subagents')):
+        question = new.get('question')
+        assessment = {key: value for key, value in new.items() if key != 'question'}
+        if (previous.get('phase') != 'analysis' or previous.get('status') not in ('continue', 'wait_user', 'paused')
+                or not isinstance(old, dict) or validate(previous)
+                or assessment != {key: value for key, value in old.items() if key != 'question'}
+                or analysis_choice_scope(previous, old) != analysis_choice_scope(current, new)
+                or not nonempty_text(question) or question != current.get('wait_evidence')):
+            return ['analysis collaboration wait requires the previously checked choice']
+    if not in_analysis or not isinstance(new, dict) or new.get('decision') not in ('enabled', 'disabled'):
+        return []
+    if (previous.get('phase') == 'analysis' and isinstance(old, dict)
+            and old.get('capability') in ('swarm', 'subagents')
+            and new.get('capability') == old.get('capability')
+            and analysis_choice_scope(previous, old) == analysis_choice_scope(current, new)):
+        if old == new and not validate(previous):
+            return []
+        question = new.get('question')
+        source = new.get('source')
+        intake = analysis_intake(current)
+        if (previous.get('status') == 'wait_user' and old.get('complex') is True
+                and old.get('decision') == 'pending' and not previous.get('interruptions')
+                and current.get('status') == 'continue'
+                and nonempty_text(question) and question == old.get('question') == previous.get('wait_evidence')
+                and not validate(previous)
+                and fresh_message(source, question)
+                and fresh_message(source, intake.get('confirmation_source'))
+                and return_source_is_eligible(source, intake.get('confirmation_source'))):
+            return []
+    return ['analysis collaboration answer requires the matching prior wait for this goal and mode']
+
+
+ANALYSIS_ACTIONS = {
+    'assess': '主控判断目标复杂度，填 analysis_collaboration 后重查。本次不派发。',
+    'ask': '只问是否开启本次只读协作，说明实际方式和资源代价。实发后等待，禁止派发。',
+    'solo': '主控独立分析并查找反证，不派发分析代理。',
+    'swarm': '核对实际同意范围后用原生蜂巢分工、交换反证，主控综合。',
+    'subagents': '核对实际同意范围后用普通子代理按不同维度独立取证，再交换质疑，主控综合。',
+}
 
 
 def validate_previous(s):
@@ -1344,12 +1471,22 @@ def validate(s, *, historical_fallback=False):
         if status == 'pending' and (item.get('blocks_plan') is False or item.get('blocks_completion') is False):
             if not isinstance(item.get('nonblocking_reason'), str) or not item['nonblocking_reason'].strip():
                 errors.append('nonblocking pending decision requires reason')
+    if (requires_analysis_choice(s) and s.get('phase') != 'analysis' and 'analysis_collaboration' not in s):
+        errors.append('discussion requires the recorded analysis collaboration assessment')
+    if 'analysis_collaboration' in s:
+        try:
+            mode = analysis_mode(s)
+            if mode == 'ask' and s.get('phase') != 'analysis':
+                errors.append('resolve analysis collaboration before leaving analysis')
+        except ValueError as exc:
+            errors.append(str(exc))
     if 'task_intake' in s:
         entry = s['task_intake']
         if (not isinstance(entry, dict)
-                or set(entry) not in ({'goal', 'confirmation_source'},
-                                      {'goal', 'confirmation_question', 'confirmation_source'})
-                or any(not isinstance(value, str) or not value.strip() for value in entry.values())):
+                or set(entry) - {'goal', 'confirmation_source', 'confirmation_question', 'collaboration_required'}
+                or not all(nonempty_text(entry.get(key)) for key in ('goal', 'confirmation_source'))
+                or ('confirmation_question' in entry and not nonempty_text(entry['confirmation_question']))
+                or ('collaboration_required' in entry and entry['collaboration_required'] is not True)):
             errors.append('task_intake requires the confirmed goal and its confirmation source')
         if any(isinstance(ident, str) and (not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]*', ident)
                 or ident in ('goal', 'review', 'close', 'intake_analysis') or ident.startswith('group_'))
@@ -1596,8 +1733,9 @@ def validate(s, *, historical_fallback=False):
         errors.append('execution_occurred must be explicitly true or false')
     if phase in ('verification', 'review') and s.get('execution_occurred') is False and s.get('read_only') is not True:
         errors.append('verification/review without execution requires read_only:true')
-    if 'read_only' in s and not isinstance(s.get('read_only'), bool):
-        errors.append('read_only must be boolean')
+    for flag in EXECUTION_LIMITS:
+        if flag in s and not isinstance(s[flag], bool):
+            errors.append(flag + ' must be boolean')
     if s.get('status') in ('wait_user', 'wait_tool', 'blocked', 'paused'):
         reason = s.get('wait_reason')
         if not isinstance(reason, str) or not reason.strip():
@@ -1985,6 +2123,7 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
             (not isinstance(current.get('task_intake'), dict) or
              current['task_intake'].get('confirmation_source') != previous['task_intake'].get('confirmation_source'))):
         errors.append('retain the original task intake confirmation')
+    errors.extend(validate_analysis_transition(previous, current))
     old_groups, new_groups = previous.get('decision_groups', []), current.get('decision_groups', [])
     if (isinstance(old_groups, list) and old_groups and isinstance(previous.get('decisions'), list)
             and not validate_decision_groups(old_groups, previous['decisions'])):
@@ -2206,6 +2345,22 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
         if (not verified_resume and not corrects_discussion_pause(previous, current)
                 and not has_new_source(current.get('resume_source'), previous.get('resume_source'))):
             errors.append('resuming paused task requires source')
+    if (previous.get('status') == current.get('status') == 'wait_user'
+            and previous.get('phase') in ('planning', 'goals')
+            and pending_authorizations(current, include_limited=True) is not None
+            and isinstance(previous.get('gates'), dict)):
+        # A temporary scope or interruption does not erase the main question's history.
+        if (any(bool(previous['gates'].get(key)) != bool(current['gates'].get(key)) for key in GATES)
+                and not has_new_source(current.get('wait_evidence'), previous.get('wait_evidence'), normalize_spacing=True)):
+            errors.append('authorization choices changed: clear the old wait or cite the new question')
+    if (previous.get('phase') == current.get('phase') == 'discussion'
+            and previous.get('status') == 'continue' and current.get('status') == 'wait_user'
+            and not current.get('interruptions') and not discussion_transition_waiting(current)
+            and not current.get('wait_decision_id')
+            and isinstance(current.get('decisions'), list)
+            and any(isinstance(row, dict) and row.get('status') == 'pending'
+                    and row.get('blocks_plan', True) is not False for row in current['decisions'])):
+        errors.append('new discussion decision wait requires wait_decision_id')
     if (previous.get('phase') == current.get('phase') == 'discussion'
             and previous.get('status') == current.get('status') == 'wait_user'
             and previous.get('wait_evidence') == current.get('wait_evidence')):
@@ -2896,6 +3051,8 @@ def route(s, *, historical_view=False):
         steps = s.get('plan', {}).get('steps', [])
         if (steps and all(isinstance(step, dict) and step.get('status') == 'done' for step in steps)):
             return {'action': 'steps_complete', 'next_action': '必须进入验证与审查'}
+        if execution_restricted(s):
+            return {'action': 'continue_local', 'next_action': '仅核对本轮明确授权的既有证据，不得推进业务步骤。'}
         return {'action': 'continue_local', 'next_action': s['next_action']}
     if s['phase'] in ('discussion', 'planning', 'goals'):
         discussion = s['phase'] == 'discussion'
@@ -2953,13 +3110,12 @@ def route(s, *, historical_view=False):
             return {'action': ('present_plan' if discussion_transition_confirmed(s)
                                else 'request_plan_transition')}
     if s['phase'] == 'analysis':
-        return {'action': 'continue_analysis', 'next_action': '必须完成分析后再进入讨论'}
+        mode = analysis_mode(s)
+        return {'action': 'continue_analysis', 'analysis_mode': mode,
+                'next_action': ANALYSIS_ACTIONS[mode]}
     result = {'action': 'continue_current_phase', 'next_action': s['next_action']}
-    if (s['phase'] in ('planning', 'goals') and s['plan'].get('presented') is True
-            and (s.get('goals') or {}).get('presented') is True
-            and s['gates'].get('plan') and s['gates'].get('goals')
-            and not any(s.get(key) for key in ('scope_limited', 'local_only', 'read_only'))):
-        missing = tuple(key for key in AUTHORIZATION_GATES if not s['gates'].get(key))
+    missing = pending_authorizations(s)
+    if missing is not None:
         result['authorization_missing'] = list(missing)
         result['authorization_options'] = authorization_options(s, missing)
     return result
@@ -3023,7 +3179,7 @@ def begin_execution(s, previous=None):
         errors.append('begin requires status continue')
     if s.get('execution_begun') is True:
         errors.append('execution already begun; reuse the existing receipt or start a new task')
-    if s.get('scope_limited') is True or s.get('local_only_read_only') is True:
+    if execution_restricted(s):
         errors.append('begin is blocked by the current scope limit')
     renewing = isinstance(previous, dict) and previous.get('execution_begun') is True
     if renewing:
@@ -3038,6 +3194,7 @@ def begin_execution(s, previous=None):
         else:
             errors.extend(validate_execution_confirmation(previous, s, renewing=True))
     elif isinstance(previous, dict):
+        errors.extend('invalid previous state: ' + error for error in validate_previous(previous))
         errors.extend(validate_execution_confirmation(previous, s, renewing=False))
     if isinstance(s.get('gates'), dict):
         errors.extend(validate_authorization_evidence(s))
@@ -3167,6 +3324,8 @@ def validate_plan_final(state, reply, payload, routed):
     action = routed['action']
     supplement = routed.get('plan_supplement') is True
     if action != 'present_plan' and not supplement and not explicit:
+        if action == 'wait_user' and pending_authorizations(state):
+            return ['check authorization options before sending with status continue, then register the actual wait']
         options = routed.get('authorization_options', [])
         if not options:
             return []
@@ -3919,14 +4078,25 @@ def apply_state_changes(previous, changes):
 
 
 def goal_confirmation_question(goal):
-    return f'我理解你的目标是「{goal}」，对吗？'
+    statement = goal.rstrip()
+    if statement.endswith('。'):
+        statement = statement[:-1]
+    return f'我理解你的目标是「{statement}」，对吗？'
 
 
 def intake(payload):
     """Route a new request before a workflow checkpoint exists."""
-    if not isinstance(payload, dict) or payload.keys() - {'goal', 'confirmation_source', 'task_id', 'decisions', 'decision_groups'}:
-        raise ValueError('intake accepts goal, confirmation_source and initial task record fields')
-    for field in payload.keys() & {'goal', 'task_id'}:
+    if isinstance(payload, dict) and 'clarification_question' in payload:
+        question = payload['clarification_question']
+        if len(payload) != 1 or not nonempty_text(question):
+            raise ValueError('clarification_question requires a single nonempty question field')
+        return {'action': 'ask_goal', 'question': question,
+                'instruction': '若材料足以推断实际需求，改用 goal 确认。选项须各有独立证据。用户未明确要材料整理成果时，禁止把整理材料列为目标或备选。证据不足时开放问用途。确须澄清才发送 question，含必要背景共一段最多两句，不加分工过程。答复后用 goal 确认整体结果，不建树。'}
+    if not isinstance(payload, dict) or payload.keys() - {'goal', 'evidence_note', 'confirmation_source', 'task_id', 'decisions', 'decision_groups'}:
+        raise ValueError('intake accepts goal, evidence_note, confirmation_source and initial task record fields')
+    if 'evidence_note' in payload and 'goal' not in payload:
+        raise ValueError('evidence_note requires goal')
+    for field in payload.keys() & {'goal', 'task_id', 'evidence_note'}:
         value = payload[field]
         if not isinstance(value, str) or not value.strip():
             raise ValueError('intake requires nonempty text for ' + field)
@@ -3936,17 +4106,16 @@ def intake(payload):
         if 'confirmation_source' in payload:
             raise ValueError('intake confirmation requires the goal it confirms')
         return {'action': 'ask_goal', 'question': '你希望用这个结果解决什么问题？',
-                'instruction': '没有任务信息时只问想解决什么。已有线索时只问用途或本次交付分界，禁止预设产物。'
+                'instruction': '尚未确认目标。派发前核对时先不发问，此回执不授予权限。先从获准材料核对实际需求和反证，能推断结果时用 goal 确认。没有任务信息时只问想解决什么。已有线索时单独提交 clarification_question，核对具体用途或交付分界的完整问句后再问，禁止预设产物。'
                                '取得答案后用新理解提交 goal 并实际询问是否准确。澄清问答或等待声明不能替代整体目标确认。'}
-    waiting = {'action': 'confirm_understanding', 'question': goal_confirmation_question(payload['goal']),
-               'instruction': '仍处于目标确认。先推想用户做完眼前动作还要拿结果做什么，区分输入、最终用途与这次交付。'
-                              '结果明确就沿用，有依据的推断用假设语气请用户验证，交付分界未明只问分歧。'
-                              '先查再确认时，若答对只能确认前置事实而非本次结果，改问用途。仅求查明事实时保留原范围。'
-                              '用一两句话确认用户想做什么、希望得到什么结果，细节留到后续。'
-                              '发送前对照用户原话和已经认可的目标，保留会改变交付的范围、环境、保存位置及权限限制。'
-                              '遗漏这类边界时先修正总体目标，再取得对应的新确认问句。'
-                              '结合实际问答判断总体目标是否获认可，禁止按词语识别答复。整条开场只交代影响方向的查证发现或材料边界和当前目标确认问题，问句前也不罗列材料细节，'
-                              '等待用户答复，禁止使用讨论阶段标题或生成任务树。'}
+    waiting = {
+        'action': 'confirm_understanding',
+        'instruction': ('只确认实际结果，不建树、不出方案。用户未明确要材料整理成果时，先排除整理材料这一目标，再核对用途、各项交付和关键限制。'
+                        '核对句中每个主体做的事、数量及范围。原文没说谁做就不补人选，材料数量不能推成人数。若有无据限定、只确认查证或夹带参数，修正 goal 再查。'
+                        '以下 question 已含确认，作为完整正文发送，不再另写前言、列表或追问。'
+                        '必要的证据限制用 evidence_note 补入后重查。整条实发一段最多两句，不复述样本细节或分工过程。收到答复按完整语义核实是否认可。'),
+        'question': payload.get('evidence_note', '').strip() + goal_confirmation_question(payload['goal']),
+    }
     if 'confirmation_source' not in payload:
         return waiting
     source = payload['confirmation_source']
@@ -3955,13 +4124,16 @@ def intake(payload):
                    for key in ('question', 'answer'))):
         raise ValueError('intake confirmation_source requires the actual question and full user answer')
     if source.get('confirmed_goal') != payload['goal']:
+        waiting['instruction'] = ('本次答复未确认最新目标。交付要求或时限变化不等于确认。'
+                                  '已暂停就停止，否则只确认尚未认可的结果，不能用附带声明提前给建议。'
+                                  + waiting['instruction'])
         return waiting
     if source['question'].strip() == source['answer'].strip():
         raise ValueError('intake requires a separate user answer to the presented question')
     state = {'task_id': payload.get('task_id', payload['goal']), 'goal': payload['goal'],
              'phase': 'analysis', 'status': 'continue',
              'task_intake': {'goal': payload['goal'], 'confirmation_question': source['question'],
-                             'confirmation_source': source['answer']},
+                             'confirmation_source': source['answer'], 'collaboration_required': True},
              'next_action': '核对目标相关事实和待决事项', 'coverage_checked': False, 'plan_requested': False,
              'decisions': payload.get('decisions', []), 'decision_groups': payload.get('decision_groups', []),
              'plan': {'presented': False}, 'gates': dict.fromkeys(GATES)}
@@ -3973,7 +4145,8 @@ def intake(payload):
             'task_tree': generate_graph('flowchart TD', state, 'intake', None),
             'instruction': '先把实际目标问句与完整用户答复对回。查证许可、暂停计划或局部确认都不能代替总体目标认可。'
                            '确已认可时，同轮创建或续用唯一任务摘要，读回任务树。'
-                           '材料可独立调查且影响交付时，优先评估已获准的只读分工和讨论审查。'
+                           '首次讨论前把原始要求逐项对回树。已定结果与限制带来源写到 confirmed_requirements 或已决节点，待决项记 decisions，勿只录问题。'
+                           '主控判断复杂度。在 analysis 状态填 analysis_collaboration，调用 next 核对。复杂目标有可用代理时，先单独询问是否开启并等待。'
                            '限制写入时在对话中保留返回的状态及树，按同一规则继续。'}
 
 
@@ -4155,6 +4328,11 @@ def check_archived_branches(graph, history):
 
 
 def check_final_record(record, history=(), *, readback=None, decision_ids=(), saved_checkpoint=None):
+    if record is None:
+        raise ValueError('Missing top-level discussion_record. For disk records supply project, summary, '
+                         'turn_id and answer. Only when writing is prohibited or not authorized, supply '
+                         'discussion_record.read_only_source with the actual restriction. '
+                         'A write failure does not qualify. Correct and rerun final before sending.')
     if isinstance(record, dict) and 'read_only_source' in record and 'readback_ranges' in record:
         raise ValueError('readback_ranges requires a disk-backed discussion record')
     if isinstance(record, dict) and set(record) == {'read_only_source'}:
@@ -4275,7 +4453,24 @@ def main():
         if previous_required:
             errors.append('previous state required for goal scope validation')
         transition_errors = []
-        if previous is not None:
+        if previous is None and isinstance(state, dict):
+            choice = state.get('analysis_collaboration')
+            if (state.get('phase') == 'analysis' and isinstance(choice, dict)
+                    and choice.get('decision') in ('enabled', 'disabled')):
+                transition_errors.append('previous state required for an analysis collaboration answer')
+            elif (state.get('phase') == 'analysis' and state.get('status') == 'wait_user'
+                  and isinstance(choice, dict) and choice.get('decision') == 'pending'
+                  and choice.get('complex') is True and choice.get('capability') in ('swarm', 'subagents')):
+                transition_errors.append('previous state required for an analysis collaboration wait')
+            elif requires_analysis_choice(state) and state.get('phase') == 'discussion':
+                transition_errors.append('previous state required for analysis collaboration handoff')
+        authorization_wait = (isinstance(state, dict) and state.get('status') == 'wait_user'
+                              and pending_authorizations(state) is not None)
+        if authorization_wait and previous is None:
+            transition_errors.append('authorization wait requires the previous task state')
+        elif authorization_wait and validate_previous(previous):
+            transition_errors.append('authorization wait requires a valid previous task state')
+        elif previous is not None:
             main_record = payload.get('discussion_record') if args.mode == 'check' else None
             transition_errors = validate_transition(previous, state, main_record=main_record)
         routed = route(state) if args.mode in ('next', 'final') else None
@@ -4321,6 +4516,14 @@ def main():
                 isinstance(state, dict) and
                 state.get('completion_basis') == 'user_requested'):
             result['instruction'] = USER_REQUESTED_COMPLETION_GUIDANCE
+        elif result.get('authorization_options'):
+            result['instruction'] = ('按缺少的选择说明范围，涉及独立复核时说明资源代价。按宿主要求排列选项，使用 request_user_input_async 时推荐项排第一，正文同序。推荐项本身写明推荐和简短理由。'
+                                     '先用实际待发稿检查 final，发出后才登记等待。')
+        elif (result.get('action') == 'paused' and not errors and state.get('phase') == 'discussion'
+              and not state.get('interruptions')):
+            result['instruction'] = '仅暂停讨论时保留待决点和讨论标题，用 waived 检查 final 或走生成入口，不追问。叫停全部操作时立即停止。'
+        elif result.get('analysis_mode'):
+            result['instruction'] = result['next_action'] + '仅限分析，不授权实施、写入或收尾复核。'
         elif result.get('action') in GUIDANCE:
             result['instruction'] = GUIDANCE[result['action']]
         if args.mode == 'next' and not errors and state.get('phase') in ('discussion', 'planning'):
@@ -4331,6 +4534,20 @@ def main():
             result['scope'] = 'structure_and_changes_and_reply' if previous is not None else 'structure_and_reply'
             if result['ok']:
                 result['draft_reply'] = draft_reply
+                if state.get('phase') == 'discussion' or routed.get('authorization_options'):
+                    result['instruction'] = '直接交付已复核的 draft_reply。避免二次撰写。实质修改先重审。'
+                    kind = discussion_handoff.get('kind') if isinstance(discussion_handoff, dict) else None
+                    if (not state.get('interruptions') and
+                            (kind in ('decision', 'plan_transition') or routed.get('authorization_options'))):
+                        result['instruction'] += ('主线问题仅实发后依据真实消息登记等待。发送即结束回合时，'
+                                                  '下轮先将原受检状态作为 previous，补录实际等待并以 next 读回，再核对回答。')
+                        result['instruction'] += '填写 wait_reason 和引用实发问题的 wait_evidence。'
+                        if kind == 'decision':
+                            result['instruction'] += '用 wait_decision_id 指向原决定。'
+                        elif kind == 'plan_transition':
+                            result['instruction'] += '用 discussion_closure_question_source 引用收口问题。'
+                    elif kind == 'return_to_main':
+                        result['instruction'] += '实发后在当前插问内登记 return_question_source，保留原主线等待。'
                 if routed.get('action') == 'discussion_report':
                     result['discussion_report_ref'] = routed['discussion_report_ref']
         else:

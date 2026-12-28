@@ -25,8 +25,14 @@ for source in files:
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(source, target)
 
+# 入口必须能在首次技能加载之前生效。只生成可选片段，不写入用户项目。
+readme = Path('README.md').read_text(encoding='utf-8')
+intro = readme.split('### Codex 项目接入\n', 1)[1]
+entry = intro.split('```markdown\n', 1)[1].split('\n```', 1)[0]
+(destination / 'references/codex-entry.md').write_text(entry.strip() + '\n', encoding='utf-8')
+
 # 复用仓库使用说明，保留运行文档引用的章节及锚点。
-sections = Path('README.md').read_text(encoding='utf-8').split('\n## ')
+sections = readme.split('\n## ')
 keep = {'30 秒选择器', '能力边界与环境适配', '使用方式', '最短完整流程', '当前版本'}
 parts = [sections[0]] + [s for s in sections[1:] if s.splitlines()[0] in keep]
 (destination / 'README.md').write_text('\n## '.join(parts).rstrip() + '\n', encoding='utf-8')
