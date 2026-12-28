@@ -1,7 +1,7 @@
 ---
 slug: task-driver-user-88546431
 displayName: Task Driver
-version: 1.5.4
+version: 1.5.5
 summary: 分别跟踪复杂任务的验收目标和执行计划，受限时单独转接，持续更新清单，中断后接续进度。
 tags: [agent, workflow, task-management]
 license: MIT
