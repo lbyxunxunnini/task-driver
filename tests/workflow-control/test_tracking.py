@@ -49,6 +49,36 @@ def host_ready(mode='plan'):
     return s
 
 
+def write_only_proposal():
+    s = host_ready()
+    for key in ('goal_tracking_host_kind', 'goal_tracking_host_id', 'goal_tracking_host_receipt',
+                'goal_tracking_host_readback', 'host_review', 'tracking_receipt'):
+        del s[key]
+    s.update(host_goal_verification='receipt_only', native_goal_request_source='明确请求原生目标',
+             native_goal_handoff=dict(context_id='T1', objective=controller.host_draft(s)['aggregate'],
+                                      schema_source='本线程写入工具定义',
+                                      readback_unavailable_source='本线程无可用原生读回入口',
+                                      authorization_index=1, check_index=2,
+                                      write_guard=dict(kind='fresh_thread', source='新线程创建回执', index=0)))
+    return s
+
+
+def write_only_ready(s=None):
+    s = write_only_proposal() if s is None else s
+    s['goal_set_check_receipt'] = preflight(s)
+    s['native_goal_handoff'].update(action_source='set_goal 调用事件', action_index=3,
+                                   receipt_source='set_goal 返回事件', receipt_index=4)
+    s['goal_tracking_host_receipt'] = '{"status":"active"}'
+    tracking_fixture(s)
+    s['tracking_receipt'].update(index=5, source='首次 Plan 同步事件')
+    s['goal_plan_start'] = dict(index=5, source=s['tracking_receipt']['source'])
+    return s
+
+
+def preflight(s, previous=None):
+    return controller.goal_set_check(s, before_execution_confirmation(s) if previous is None else previous)
+
+
 def route_events():
     return dict(context_id='T1', routes={
         name: dict(context_id='T1', event_id=name + '-event', index=index, result='absent')
@@ -183,6 +213,288 @@ class TrackingTests(unittest.TestCase):
         self.assertFalse(begin(s)['ok'])
         s['goal_plan_start']['index'] = 3
         self.assertTrue(begin(s)['ok'], begin(s))
+
+    def test_write_only_native_goal_begins_without_readback_or_host_id(self):
+        proposal = write_only_proposal()
+        proc = subprocess.run([sys.executable, str(SCRIPT), 'goal-set-check', '--state', '-'],
+                              input=json.dumps(dict(state=proposal, previous=before_execution_confirmation(proposal))),
+                              text=True, capture_output=True, check=True)
+        s = write_only_ready(proposal)
+        self.assertEqual(json.loads(proc.stdout)['goal_set_check_receipt'], s['goal_set_check_receipt'])
+        result = begin(s)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(result['execution_receipt']['goal_tracking']['host_goal_verification'], 'receipt_only')
+        self.assertIsNone(result['execution_receipt']['goal_tracking']['host_id'])
+
+    def test_set_preflight_protects_an_existing_or_unresolved_goal(self):
+        for key, value in (
+                ('goal_tracking_confirmation_source', ''),
+                ('goal_deleted_source', '用户删除目标'),
+                ('goal_tracking_host_id', '已有宿主 ID'),
+                ('goal_tracking_host_receipt', '{"status":"active"}'),
+                ('coverage_checked', False),
+                ('decisions', [dict(id='D1', status='pending')]),
+                ('operations', [dict(id='O1', status='unknown', blocks_next=False,
+                                     host_goal_action='set', index=1, context_id='T1')])):
+            s = write_only_proposal()
+            s[key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                preflight(s)
+        for kind in ('unknown', 'already_active', None):
+            s = write_only_proposal()
+            s['native_goal_handoff']['write_guard']['kind'] = kind
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                preflight(s)
+        s = write_only_proposal()
+        s['native_goal_handoff'].update(action_index=1, action_source='先前写入未返回')
+        with self.assertRaisesRegex(ValueError, 'earlier set_goal attempt'):
+            preflight(s)
+        for kind in ('verified_empty', 'replacement_authorized'):
+            s = write_only_proposal()
+            s['native_goal_handoff']['write_guard'].update(kind=kind, source='本次空槽或替换许可')
+            self.assertTrue(begin(write_only_ready(s))['ok'], kind)
+
+    def test_preflight_and_begin_reject_recorded_early_plan_sync(self):
+        proposal = write_only_proposal()
+        previous = before_execution_confirmation(proposal)
+        previous['tracking_receipt'] = dict(index=1, source='实际的过早同步')
+        with self.assertRaisesRegex(ValueError, 'Plan was already synchronized'):
+            preflight(proposal, previous)
+        result = controller.begin_execution(write_only_ready(proposal), previous)
+        self.assertFalse(result['ok'])
+        self.assertIn('receipt_only cannot replace a recorded earlier first Plan sync', result['errors'])
+        proposal = write_only_proposal()
+        proposal['gates']['execution'] = proposal['plan']['evidence']
+        proposal['authorization_evidence']['execution']['source'] = proposal['plan']['evidence']
+        with self.assertRaisesRegex(ValueError, 'new user execution confirmation'):
+            preflight(proposal)
+
+    def test_write_only_carries_every_confirmed_condition_on_resume(self):
+        s = write_only_proposal()
+        s['goals']['included'][0]['conditions'] = {'C1': '第一个必要结果', 'C2': '第二个必要结果'}
+        s['goal_scope_baseline']['included'] = copy.deepcopy(s['goals']['included'])
+        with self.assertRaisesRegex(ValueError, 'confirmed acceptance criteria'):
+            preflight(s)
+        s['native_goal_handoff']['objective'] = controller.host_draft(s)['aggregate']
+        self.assertIn('C1：第一个必要结果', s['native_goal_handoff']['objective'])
+        self.assertIn('C2：第二个必要结果', s['native_goal_handoff']['objective'])
+        previous = before_execution_confirmation(s)
+        previous['goals']['included'][0]['conditions']['C2'] = '不同的验收结果'
+        with self.assertRaisesRegex(ValueError, 'already presented'):
+            preflight(s, previous)
+        s = write_only_ready(s)
+        result = begin(s)
+        self.assertTrue(result['ok'], result)
+        s.update(execution_begun=True, execution_receipt=result['execution_receipt'])
+        s['goals']['included'][0]['conditions']['C2'] = '反转后的结果'
+        self.assertIn('set_goal objective must match the confirmed acceptance criteria', controller.validate(s))
+
+    def test_unknown_native_write_prevents_goal_fallback_even_without_blocks_next(self):
+        s = ready('plan')
+        s['operations'] = [dict(id='O1', reference='实际 set 调用', status='unknown',
+                                side_effect=True, blocks_next=False, host_goal_action='set',
+                                context_id='T1', index=1)]
+        with self.assertRaisesRegex(ValueError, 'existing Goal write'):
+            controller.goal_fallback_receipt(s)
+        self.assertFalse(begin(s)['ok'])
+        previous = before_execution_confirmation(write_only_proposal())
+        previous['native_goal_handoff'].update(action_index=3, action_source='已发出且结果不明的原生写入')
+        with self.assertRaisesRegex(ValueError, 'pending operation'):
+            preflight(write_only_proposal(), previous)
+        local = ready('plan')
+        local['native_goal_handoff'] = copy.deepcopy(previous['native_goal_handoff'])
+        with self.assertRaisesRegex(ValueError, 'existing Goal write'):
+            controller.goal_fallback_receipt(local)
+        s = ready('plan')
+        self.assertIn('preserve the unresolved native set_goal call until its result is evidenced',
+                      controller.validate_transition(previous, s))
+        for handoff in (
+                dict(action_index=3, action_source='旧版只保存了调用事件'),
+                dict(write_guard={'kind':'fresh_thread'}, action_index=3, action_source='set 调用',
+                     receipt_index=4, receipt_source='返回事件记录了超时')):
+            previous['native_goal_handoff'] = handoff
+            local['native_goal_handoff'] = copy.deepcopy(handoff)
+            local['goal_tracking_host_receipt'] = '{"status":"timeout"}'
+            with self.subTest(handoff=handoff):
+                with self.assertRaisesRegex(ValueError, 'pending operation'):
+                    preflight(write_only_proposal(), previous)
+                with self.assertRaisesRegex(ValueError, 'existing Goal write'):
+                    controller.goal_fallback_receipt(local)
+                self.assertFalse(begin(local)['ok'])
+
+    def test_preflight_rejects_stale_empty_slot_in_existing_thread(self):
+        previous = write_only_ready()
+        previous.update(execution_begun=True, execution_receipt=begin(previous)['execution_receipt'])
+        s = write_only_proposal()
+        s['execution_reset_source'] = '准备重新开工'
+        s['native_goal_handoff']['write_guard'].update(kind='verified_empty', source='早于原写入的空槽证据')
+        with self.assertRaisesRegex(ValueError, 'write safety evidence after the prior receipt'):
+            preflight(s, previous)
+
+    def test_write_only_draft_includes_recovered_evidence_conditions(self):
+        s = write_only_proposal()
+        s['goals']['evidence_conditions'] = {'G1': {'C1': '使用指定来源', 'C2': '保留排序约束'}}
+        s['native_goal_handoff']['objective'] = controller.host_draft(s)['aggregate']
+        self.assertIn('C1：使用指定来源', s['native_goal_handoff']['objective'])
+        s = write_only_ready(s)
+        result = begin(s)
+        self.assertTrue(result['ok'], result)
+        s.update(execution_begun=True, execution_receipt=result['execution_receipt'])
+        changed = copy.deepcopy(s)
+        changed['goals']['evidence_conditions']['G1']['C2'] = '改变排序约束'
+        self.assertIn('set_goal objective must match the confirmed acceptance criteria', controller.validate(changed))
+        self.assertIn('retain recovered evidence conditions for unchanged goals',
+                      controller.validate_transition(s, changed))
+
+    def test_write_only_needs_original_active_receipt_and_timely_handoff(self):
+        s = write_only_ready()
+        for key, value in (
+                ('goal_tracking_host_receipt', '{"status":"complete"}'),
+                ('goal_tracking_host_receipt', '{}'),
+                ('goal_tracking_host_receipt', '调用已发出'),
+                ('goal_set_check_receipt', None),
+                ('goal_tracking_host_id', 'T1'),
+                ('goal_tracking_host_readback', [dict(host_id='T1', objective='由请求复制')]),
+                ('host_goal_verification', 'unknown')):
+            bad = copy.deepcopy(s)
+            bad[key] = value
+            with self.subTest(key=key, value=value):
+                self.assertFalse(begin(bad)['ok'])
+        for key, value in (
+                ('context_id', 'T2'), ('objective', '别的目标'),
+                ('action_index', 2), ('receipt_index', 5), ('receipt_source', 'set_goal 调用事件')):
+            bad = copy.deepcopy(s)
+            bad['native_goal_handoff'][key] = value
+            with self.subTest(key=key, value=value):
+                self.assertFalse(begin(bad)['ok'])
+        with patch.dict('os.environ', CODEX_THREAD_ID='T2'):
+            self.assertFalse(begin(s)['ok'])
+
+    def test_write_only_resume_preserves_receipt_and_initial_plan_event(self):
+        s = write_only_ready()
+        s.update(execution_begun=True, execution_receipt=begin(s)['execution_receipt'])
+        current = copy.deepcopy(s)
+        current['plan']['steps'][0].update(status='in_progress')
+        current['tracking_receipt'].update(
+            index=6, source='第二次 Plan 同步事件', readback=controller.tracking_snapshot(current),
+            message=controller.tracking_list(controller.tracking_snapshot(current)))
+        self.assertEqual([], controller.validate(current))
+        self.assertEqual([], controller.validate_transition(s, current))
+        forged = copy.deepcopy(current)
+        forged['goal_plan_start'].update(index=6, source=forged['tracking_receipt']['source'])
+        forged['execution_receipt'] = controller.execution_receipt(forged)
+        self.assertIn('preserve the original first Plan sync for the same Goal tracking',
+                      controller.validate_transition(s, forged))
+        forged = copy.deepcopy(current)
+        forged['goal_set_check_receipt']['write_guard']['source'] = '伪造的旧会话写入证明'
+        self.assertTrue(controller.validate(forged))
+        proposed = write_only_proposal()
+        proposed['native_goal_handoff']['write_guard']['source'] = '重开任务被误认为新会话'
+        repeated = write_only_ready(proposed)
+        self.assertIn('a thread with a prior set_goal cannot be treated as fresh',
+                      controller.validate_transition(s, repeated))
+        proposed = write_only_proposal()
+        proposed['native_goal_handoff']['write_guard'].update(kind='verified_empty', source='旧空槽确认')
+        repeated = write_only_ready(proposed)
+        self.assertIn('new set_goal needs write safety evidence after the prior receipt',
+                      controller.validate_transition(s, repeated))
+
+    def test_active_write_only_receipt_cannot_replace_completion_evidence(self):
+        s = write_only_ready()
+        result = begin(s)
+        s.update(phase='verification', status='complete', execution_occurred=True,
+                 execution_begun=True, execution_receipt=result['execution_receipt'])
+        s['goals']['evidence_map'] = {}
+        errors = controller.validate(s)
+        self.assertIn('goal evidence missing: G1', errors)
+        self.assertIn('unfinished plan steps prevent completion: S1', errors)
+
+    def test_stop_requires_evidence_same_goal_and_a_separate_complete_receipt(self):
+        s = write_only_ready()
+        result = begin(s)
+        s.update(phase='verification', status='complete', execution_occurred=True,
+                 execution_begun=True, execution_receipt=result['execution_receipt'],
+                 current_product='构建1', completion_evidence=dict(
+                     kind='message', source='实际交付', product='构建1'),
+                 host_goal_completion='pending', goal_stop_check_index=7,
+                 goal_stop_context_source='同线程原目标仍归属该任务的证据')
+        s['plan']['steps'][0].update(status='done', evidence='实际交付')
+        tracking_fixture(s)
+        s['tracking_receipt'].update(index=6, source='最终 Plan 同步')
+        proof = controller.goal_stop_check(s)
+        foreign = copy.deepcopy(s)
+        foreign.update(read_only=True, execution_occurred=False)
+        foreign['native_goal_handoff']['context_id'] = 'T2'
+        with self.assertRaisesRegex(ValueError, 'current context'):
+            controller.goal_stop_check(foreign)
+        foreign.pop('execution_begun')
+        with self.assertRaisesRegex(ValueError, 'business completion'):
+            controller.goal_stop_check(foreign)
+        replaced = copy.deepcopy(s)
+        replaced['operations'] = [dict(id='O2', reference='实际替换', status='succeeded',
+                                       evidence='已替换', side_effect=True, blocks_next=False,
+                                       host_goal_action='replace', context_id='T1', index=7)]
+        with self.assertRaisesRegex(ValueError, 'same current goal'):
+            controller.goal_stop_check(replaced)
+        replaced['status'] = 'continue'
+        replaced['phase'] = 'execution'
+        self.assertIn('receipt_only Goal has changed; resolve its status before any further action',
+                      controller.validate(replaced))
+        lost = copy.deepcopy(replaced)
+        lost['operations'][0].pop('host_goal_action')
+        self.assertIn('retain the recorded Goal operation and result: O2',
+                      controller.validate_transition(replaced, lost))
+        lost.pop('operations')
+        self.assertIn('retain the recorded Goal operation and result: O2',
+                      controller.validate_transition(replaced, lost))
+        deleted = copy.deepcopy(s)
+        deleted.update(goal_deleted_source='用户删除原生目标', host_goal_completion='unavailable')
+        self.assertEqual([], controller.validate(deleted))
+        s.update(goal_stop_check_receipt=proof, host_goal_completion='complete')
+        self.assertTrue(controller.validate(s))
+        s['native_goal_stop_receipt'] = dict(context_id='T1', action_source='实际 stop 调用',
+                                             receipt_source='实际 stop 返回', action_index=8,
+                                             receipt_index=9, result={'status':'complete'})
+        self.assertEqual([], controller.validate(s))
+        reverted = copy.deepcopy(s)
+        reverted['host_goal_completion'] = 'pending'
+        reverted.pop('native_goal_stop_receipt')
+        reverted.pop('goal_stop_check_receipt')
+        self.assertIn('preserve the completed native Goal and its stop receipt',
+                      controller.validate_transition(s, reverted))
+        s['native_goal_stop_receipt']['result'] = {'status':'unknown'}
+        self.assertIn('host Goal completion requires a matching successful stop_goal receipt',
+                      controller.validate(s))
+
+    def test_superseded_write_only_goal_remains_history_for_readonly_acceptance(self):
+        s = write_only_ready()
+        result = begin(s)
+        s.update(execution_begun=True, execution_receipt=result['execution_receipt'])
+        s['plan']['steps'][0].update(status='done', evidence='已交付')
+        tracking_fixture(s)
+        previous = copy.deepcopy(s)
+        s.update(phase='review', read_only=True, execution_occurred=True,
+                 prior_execution_authorization=result['execution_receipt'],
+                 host_goal_sync='unavailable', goal_revision='用户澄清',
+                 superseded_goals=[dict(local_goal_id=s['goals']['local_goal_id'],
+                                         objective=s['native_goal_handoff']['objective'],
+                                         source='用户澄清', superseded_by='新范围')],
+                 impact_review={'reason': '仅验收既有产物', 'retained': ['plan', 'execution', 'subagents']})
+        s['goals']['included'][0].update(criterion='新验收口径', meaning_revision='用户澄清')
+        s['goal_scope_baseline']['included'] = copy.deepcopy(s['goals']['included'])
+        s['gates'].update(goals='确认新范围', execution='仅按新范围验收既有结果')
+        tracking_fixture(s)
+        self.assertEqual([], controller.validate(s))
+        self.assertEqual([], controller.validate_transition(previous, s))
+        deleted = copy.deepcopy(s)
+        deleted['goal_deleted_source'] = '同时删除了原生 Goal'
+        self.assertEqual([], controller.validate(deleted))
+        self.assertEqual([], controller.validate_transition(previous, deleted))
+        changed = copy.deepcopy(s)
+        changed['native_goal_handoff']['receipt_source'] = '被替换的成功回执事件'
+        self.assertTrue(controller.validate(changed))
+        s['read_only'] = False
+        self.assertTrue(controller.validate(s))
 
     def test_requested_goal_fallback_needs_permission_and_keeps_proof(self):
         s = ready('plan')

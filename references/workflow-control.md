@@ -235,9 +235,9 @@ python3 /absolute/path/task-driver/scripts/workflow_control.py next \
 
 ### 目标回读与转接
 
-独立登记 `goal_tracking_mode: host | markdown | conversation`、`plan_tracking_mode: plan | markdown | conversation` 和稳定的 `goal_tracking_source`。两路都在本地时使用同一载体。所有模式都要有 `goals.local_goal_id`。宿主或用户确认的方式保留 `goal_tracking_confirmation_source`。宿主必须有实际 `goal_tracking_host_id` 和非空文本 `goal_tracking_host_receipt`。结构化回执可用原始 JSON 文本保存，读回的目标列表另填 `goal_tracking_host_readback`。本地目标必须有`goal_tracking_fallback_reason` 和 `goal_tracking_fallback_evidence`。符合[无损转接条件](execution.md#宿主目标工具协议)时用 `tracking_transfer` 代替新增确认，分别填目标的 `from_mode`、`to_mode` 和计划的 `from_plan`、`to_plan`（首次从 host 和 plan 起算，未变化的一路填相同值）、`reason:unsupported|unavailable|restricted`、实际告知位置 `notice`、同一事件记录中的通知序号 `notice_index` 与首次转接序号 `transfer_index`（按原消息和工具事件发生顺序从零计，通知必须在前，对话跟踪以实际展示为转接）、原 ID 与进度证据的保存位置 `preserved_state`、`lossless:true` 和 `conflicts:[]`。每次切换用新的真实通知，按同一份事件记录核对时序和原授权，禁止以缺授权或不可确定的结果转接。跟踪方式为 `unavailable` 时禁止进入执行。仅换载体沿用业务授权并按上文续签。
+独立登记 `goal_tracking_mode: host | markdown | conversation`、`plan_tracking_mode: plan | markdown | conversation` 和稳定的 `goal_tracking_source`。两路都在本地时使用同一载体。所有模式都要有 `goals.local_goal_id`。宿主或用户确认的方式保留 `goal_tracking_confirmation_source`。宿主必须有实际的非空文本 `goal_tracking_host_receipt`。完整路径另填实际 `goal_tracking_host_id` 和真实正文 `goal_tracking_host_readback`。结构化回执可用原始 JSON 文本保存。原生写入回执按[写入前预检及回执](#原生目标写入前预检及回执)登记。本地目标必须有`goal_tracking_fallback_reason` 和 `goal_tracking_fallback_evidence`。符合[无损转接条件](execution.md#宿主目标工具协议)时用 `tracking_transfer` 代替新增确认，分别填目标的 `from_mode`、`to_mode` 和计划的 `from_plan`、`to_plan`（首次从 host 和 plan 起算，未变化的一路填相同值）、`reason:unsupported|unavailable|restricted`、实际告知位置 `notice`、同一事件记录中的通知序号 `notice_index` 与首次转接序号 `transfer_index`（按原消息和工具事件发生顺序从零计，通知必须在前，对话跟踪以实际展示为转接）、原 ID 与进度证据的保存位置 `preserved_state`、`lossless:true` 和 `conflicts:[]`。每次切换用新的真实通知，按同一份事件记录核对时序和原授权，禁止以缺授权或不可确定的结果转接。跟踪方式为 `unavailable` 时禁止进入执行。仅换载体沿用业务授权并按上文续签。
 
-`host` 模式按真实工具设置 `goal_tracking_host_kind: aggregate | task_list`。将创建、查询或更新实际返回的宿主 ID 与正文保存到 `goal_tracking_host_readback`（如 `[{"host_id":"实际 ID","objective":"实际读回正文"}]`）。任务列表 ID 各不相同，主宿主 ID 对应其中一项。每次实际读回后主控都逐项对照已确认的验收条件，填写顶层 `host_review` 的 `mapping`、`result`、`differences` 和 `conflicts`。映射是宿主 ID 到目标 ID 数组，聚合一条覆盖全部，列表每条对应一个目标。`differences` 用非空字符串概括实际差异，无差异也如实说明。等义填 `result:equivalent` 和 `conflicts:[]`；发现冲突时记录依据并先处理，禁止按等义推进。实际读回保留于原字段，复核只记映射和结论。旧记录从真实返回补录，不为补录重建目标。
+完整读回的 `host` 模式按真实工具设置 `goal_tracking_host_kind: aggregate | task_list`。将创建、查询或更新实际返回的宿主 ID 与正文保存到 `goal_tracking_host_readback`（如 `[{"host_id":"实际 ID","objective":"实际读回正文"}]`）。任务列表 ID 各不相同，主宿主 ID 对应其中一项。每次实际读回后主控都逐项对照已确认的验收条件，填写顶层 `host_review` 的 `mapping`、`result`、`differences` 和 `conflicts`。映射是宿主 ID 到目标 ID 数组，聚合一条覆盖全部，列表每条对应一个目标。`differences` 用非空字符串概括实际差异，无差异也如实说明。等义填 `result:equivalent` 和 `conflicts:[]`；发现冲突时记录依据并先处理，禁止按等义推进。实际读回保留于原字段，复核只记映射和结论。旧记录从真实返回补录，不为补录重建目标。
 
 旧宿主目标已有替代记录但无法同步时，按当前范围核对既有结果、执行只读审查和业务收尾。范围变化使原回执失效时，保留原 `begin` 的有效授权引用 `prior_execution_authorization`，核实同一任务及原操作来源。不得据旧授权开始写入或派发执行代理。任务列表的替代例外仅适用于与实际旧目标含义一致且有替代记录的条目，使用 `replacement_goal_ids` 指向现行验收项，纯删除使用空数组；其余条目仍逐项复核。
 
@@ -252,7 +252,7 @@ python3 /absolute/path/task-driver/scripts/workflow_control.py next \
 1. 顶层 `tracking_checks` 依次列实际未能使用的能力。目标非 host 列 host，计划非 plan 列 plan，任一路使用对话或双原生但不能持久化时再列 markdown。无需降级且已持久化填空数组。用户明确限制某一路时按 restricted 引用原要求，不把缺少授权当作限制。每项填 `mode`、真实操作或约束出处 `source`、具体原因 `reason`、`result:unsupported|restricted|unavailable`、事件序号 `index`。同一份能力清单能证明多项时可同序，但必须分别评估；最后一项早于自动转接通知。Markdown 受限须有实际写入限制或失败依据。可修复错误先处理，缺授权、未知结果不能列作不可用。
 2. 顶层 `tracking_receipt` 填计划载体 `mode`（等于 `plan_tracking_mode`）、实际更新或展示位置 `source`、事件序号 `index` 和核实后的 `readback`。首次回执不得早于转接。同载体进度变化须用严格递增的事件序号及新的实际事件出处，保留原转接顺序和稳定的 `goal_tracking_source`。原载体、授权及结构未变时不重复开工。旧版单路记录如保留有效的结构化开工回执，可按旧格式证明此前进度，不得用它代替本次检查。旧版 host 补齐原生计划和缺失的本地 ID 时保留目标授权和原回执，重新 begin。旧版 markdown、conversation 的原计划载体就是该模式，未换载体时保留原转接记录，按当时来源补齐计划字段。切换时按原实际载体填写 from_plan 并重新告知。旧任务缺证时从实际记录补齐，不能虚构历史，必要时重新检查并同步当前进度。
 
-用户指定原生 Goal 时，从实际消息登记 `native_goal_request_source`，续接保留。原生路径在首次同步 Plan 前登记 `native_goal_handoff`：`query_source`、`query_index`、`query_result: matched | empty`，`action: reuse | create`、`action_source`、`action_index`，`readback_source`、`readback_index` 和 `status: active`。同一次查询已经读回匹配且处于执行中的目标时，复用和读回可引用同一事件。创建必须在查无目标之后，创建后的独立读回必须在 Plan 前。切换时保留失效交接证据到原记录，只把当前路径的有效交接写入当前状态。
+用户指定原生 Goal 时，从实际消息登记 `native_goal_request_source`，续接保留。完整读回路径在首次同步 Plan 前登记 `native_goal_handoff`：`query_source`、`query_index`、`query_result: matched | empty`，`action: reuse | create`、`action_source`、`action_index`，`readback_source`、`readback_index` 和 `status: active`。同一次查询已经读回匹配且处于执行中的目标时，复用和读回可引用同一事件。创建必须在查无目标之后，创建后的独立读回必须在 Plan 前。切换时保留失效交接证据到原记录，只把当前路径的有效交接写入当前状态。
 
 提交指定原生 Goal 的交接或新的本地降级回执时，`goal_plan_start` 的 `index` 和 `source` 必须引用本次交接中的首次计划同步，即使它早于 Goal 就绪也须如实登记。发生降级转接时同时保留首次告知的 `notice_index`。转接必须早于首次原生 Plan 同步，两路在同一个本地载体同时建立时可用同一事件。后续 Plan 更新只更新当前 `tracking_receipt`，连续使用同一目标载体时沿用原 `goal_plan_start`，禁止用后来的清单同步覆盖首次事件。
 
@@ -282,15 +282,30 @@ python3 scripts/discussion_record.py progress --project /project --summary .task
 
 步骤、受阻原因、验收目标或步骤证据变化后，先在同一载体同步再检查当前状态。恢复时先核对原清单和最新可用能力。换载体遵守上节转接及续签条件。脚本检查结构、时序和读回一致性，宿主事件真伪、授权及实际含义由模型回查原始记录。
 
+### 原生目标写入前预检及回执
+
+只在[原生目标回执模式](execution.md#原生目标回执模式)适用时填写 `goal_tracking_mode:host` 和 `host_goal_verification:receipt_only`。保留完整的 `goals.included` 和稳定的 `goals.local_goal_id`。沿用通常的讨论收口、计划目标展示、开工与复核授权。以实际消息登记 `native_goal_request_source` 和 `goal_tracking_confirmation_source`。
+
+1. 在 `native_goal_handoff` 填 `context_id`、实际拟提交的 `objective`（`host-draft` 的聚合原文，包含正式和已补录的必要验收条件）、`schema_source`、`readback_unavailable_source` 和 `authorization_index`。会话标识来自当前宿主，Codex 进程提供 `CODEX_THREAD_ID` 时与其一致。schema 引用当前 set 工具定义，无法读回的证据引用已核实的可用入口及其结果。
+2. 填 `write_guard:{kind,source,index}`，其中 `kind` 为 `fresh_thread`、`verified_empty` 或 `replacement_authorized`。分别引用实际新建无目标线程的凭据、当前目标为空的可靠证据、明确替换现有目标的用户许可。索引采用原会话实际事件顺序。先从原记录和宿主核实没有仍在运行或结果未知的旧写入。填写 `check_index`，调用 `python3 scripts/workflow_control.py goal-set-check --state -`，提交 `{"state":拟写入状态,"previous":取得执行确认前的实际检查点}`，保存实际返回的 `goal_set_check_receipt`。续签采用实际上一份有效开工状态及新授权，不得反推或重造前态。预检须早于写入，不能用之后的检查补签。保留预检及实际调用的来源，为中断后查证提供依据。
+3. 通过预检后按当前 schema 提交这段 `objective`。补 `action_source`、`action_index` 和实际返回的 `receipt_source`、`receipt_index`。在 `goal_tracking_host_receipt` 保存工具原始结构化业务返回的 JSON 文本，只有确认成功的 `{"status":"active"}` 可以进入下一步。缺少独立查询时省略 `goal_tracking_host_id`、`goal_tracking_host_readback` 和 `host_review`。禁止把线程 ID、本地 ID、请求正文或回执伪装成这些字段。
+4. 活跃回执早于 `goal_plan_start` 所引用的首次 Plan 同步，随后按原步骤登记两路回执并调用 `begin`。开工回执绑定原生写入证据。续接沿用同一线程、原生回执和首次同步事件；后续 Plan 更新只变更当前计划回执。写入结果不明先查证，不能以本地降级、再次 set 或重新签发预检掩盖未知结果。仅有调用、报错、超时或返回事件位置仍属于结果未确认。任何挂起的原生操作均在现有 `operations` 中保留原事件，并登记 `host_goal_action:set|stop|replace|delete|pause`、`context_id` 和 `index`。移除已解决的旧 set 交接前，操作须保留其调用来源、状态、结果证据和随后独立核实的 `goal_followup_source`、`goal_followup_index`。观察到后续替换、删除或暂停时记录对应动作和证据，续接保留已确认的结果。用户删除仍保留 `goal_deleted_source`。禁止把这些变化当作继续写入或停止当前宿主 Goal 的许可。
+
+### 原生目标停止前预检及回执
+
+原生回执模式完成时，用 `host_goal_completion:pending|unavailable|complete` 记录实际宿主状态。本案验收通过、已实际交付并确认目标归属后，按现有完成口径提交 `status:complete`、`host_goal_completion:pending`、`goal_stop_context_source`（本线程和当前目标归属依据）与晚于最后 Plan 同步的实际 `goal_stop_check_index`，调用 `python3 scripts/workflow_control.py goal-stop-check --state -`。只有取得成功回执才能按实际 schema 调用停止工具。调用前把预检回执保留于 `goal_stop_check_receipt`。
+
+只有实际收到 `{"status":"complete"}`，才将 `host_goal_completion` 改为 `complete`，并填 `native_goal_stop_receipt` 的 `context_id`、`action_source`、`action_index`、`receipt_source`、`receipt_index` 和原始结构化业务 `result`。原始创建回执仍为 active。失败、未知或无法安全操作时保留真实操作记录与 pending 或 unavailable，分别交付实际业务和宿主状态。已删除或已被替换时禁止继续操作旧宿主目标，既有成果仍可依原授权做只读验收或如实收尾。
+
 ### 暂停与目标状态
 
 `discussion_question_waiver_source` 必须记录明确暂停或任务结束的实际来源。进入暂停须引用新的明确暂停消息，与旧的范围或免问来源区分。暂停整个讨论时同时填写 `status:paused`、`discussion_pause_scope:discussion` 和 `wait_reason`。暂停期间保留原操作及其结果状态。目标确认前暂停直接停在原处，不建树。主线暂停且有插问时，以 `next` 的实际动作决定处理、等待、对账或保持暂停，不绕过插问恢复主线。已进入讨论且无插问、仅暂停讨论时，`waived` 只免提问。停止业务推进，保留原待决和讨论标题，手工模式用真实前态核对 `next` 的 `paused` 动作，再以 `waived` 交接送检 `final`。生成模式沿用完整读回和生成检查。明确禁止工具或要求停止全部操作时立即遵守，不声称已完成未执行的检查。旧的局部交付标记不得用于免问。
 
 `goals` 必须仅保留当前有效目标。目标变化时，`superseded_goals` 必须保存旧目标原文、`host_id`、新范围来源及 `superseded_by`，禁止把已取代的目标标作当前目标。`host_goal_sync` 必须据实际同步情况记录 `synced`、`stale` 或 `unavailable`，并满足下述宿主 ID 约束。完成时可同时报告业务已验收和宿主目标 `stale/unavailable`。
 
-无 Goal 模式时，`superseded_goals` 的 `host_id` 可为空或 `null`，但必须提供稳定的 `local_goal_id`。当前 `goals` 也必须记录同名的稳定 `local_goal_id`。有真实宿主目标时，必须优先保留 `host_id`。禁止伪造宿主 ID。
+本地跟踪或原生回执模式下没有可用宿主目标 ID 时，`superseded_goals` 的 `host_id` 可省略、为空或为 `null`，但必须提供稳定的 `local_goal_id`。当前 `goals` 也必须记录同名的稳定 `local_goal_id`。有真实宿主目标时，必须优先保留 `host_id`。禁止伪造宿主 ID。
 
-`host_goal_sync` 为 `synced` 或 `stale` 时，必须仍有非空宿主 `host_id`。无宿主目标时省略或填 `null`。只有已登记被替代目标且无法同步时才用 `unavailable`，禁止声称宿主目标已同步。
+`host_goal_sync` 为 `synced` 或 `stale` 时，必须仍有非空宿主 `host_id`。无宿主目标时省略或填 `null`。只有已登记被替代目标且无法同步时才用 `unavailable`。回执模式原目标没有宿主 ID 时，被替代且无法同步使用 `unavailable`；原回执不能支持 `synced` 或带宿主 ID 的 `stale`。禁止声称宿主目标已同步。
 
 目标展示时，`goals.included` 必须仅包含 `kind:changed`（改动直接结果）或 `kind:associated`（直接关联结果），每项必须有 `id`、`criterion` 和 `source`。`goals.excluded` 每项必须有 `id`、`item` 和用户 `source`。`goals.evidence_map` 必须按当前 `included` 的 `id` 保存[证据记录](verification.md#执行验证)列表。例如 `{"G1":[{"kind":"tool","source":"本次测试原始输出或可回查工具事件","subject":"实际被测构建或版本","action":"实际输入和操作","observed":"明确输入下的实际断言结果","product":"当前构建标识","result":"pass"}]}`。旧字符串引用可用作查证线索，必须从实际来源核对并补录，禁止只换格式。默认完成时，每个 `included` 必须有结构化证据。完成前按[实际交付](verification.md#执行验证)记录 `current_product` 及 `completion_evidence` 的 kind、source、product。按用户要求结束且缺少该记录时，相关目标必须列入未验证。禁止在 `evidence_map` 中使用 `excluded` 或未知 ID。证据来源、测试覆盖及版本的真实性和适用性必须由验证和审查核对。
 

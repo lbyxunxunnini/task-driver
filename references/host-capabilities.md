@@ -4,7 +4,7 @@
 
 ## 如何判断
 
-- **目标**承载最终验收条件。先查询当前会话的目标，核对内容和状态，再复用或按授权创建，读回稳定标识和实际正文。更新时带上最新版本或修订号。只提供进度上报的接口不能用于创建。用户命令仅供人操作，已由用户启用的目标须有可核对状态，不能靠输出命令文本或另起会话代办。
+- **目标**承载最终验收条件。能查询时先查询当前会话的目标，核对内容和状态，再复用或按授权创建，读回稳定标识和实际正文。只提供原生写入时按下文核实是否能用写入回执。更新时带上宿主支持的最新版本或修订号。只提供进度上报的接口不能用于创建。用户命令仅供人操作，已由用户启用的目标须有可核对状态，不能靠输出命令文本或另起会话代办。
 - **计划**承载有序步骤。逐项工具先列出和读取，再按 ID 创建或更新；整表工具保留已有无关内容后提交完整列表。不能核实旧内容且可能覆盖时，按冲突处理。仅能生成方案、审批、分派子代理或启动后台任务不满足持续跟踪要求。无查询接口时保留实际成功事件、提交内容和最新可靠快照，不虚构 ID 或读回。
 - **状态**按当前 schema 映射。内部 `pending / in_progress / done / blocked` 分别表示待开始、进行中、完成、受阻。外部完成值可能是 `completed`、`done` 或 `closed`。不支持受阻时保持未完成，在条目或摘要中说明原因。一个执行步骤通过不代表关联目标已验收。
 - **共用任务列表**只用一份。已有独立 Goal 时，任务列表跟踪步骤。没有独立 Goal 且只有一套多步清单时，优先给步骤，目标在摘要或对话中独立验收。只有具备独立目标条目和回读能力、且不会占用唯一计划列表时，才按 `task_list` 跟踪目标。禁止重复创建或把步骤冒充目标。
@@ -17,7 +17,7 @@
 | Claude Code | [用户命令 /goal](https://code.claude.com/docs/en/goal) 可查看和设置，重新设置会替换原目标。不要用模型生成命令代替用户操作。 | [TaskList、TaskGet、TaskCreate、TaskUpdate](https://code.claude.com/docs/en/tools-reference) 按 ID 操作。另一种配置提供 TodoWrite 整表。模型或配置可能隐藏工具，按需发现。EnterPlanMode 和 ExitPlanMode 用于规划和审批。 |
 | CodeBuddy | [CLI /goal](https://www.codebuddy.cn/docs/cli/goal) 由用户设置或查看完成条件。 | [任务工具](https://www.codebuddy.cn/docs/cli/tools-reference) 查 TaskList、TaskGet，按 TaskCreate 返回 ID 用 TaskUpdate 更新，复查列表。 |
 | Qoder | [CLI /goal](https://docs.qoder.com/cli/goal-reference) 可替换当前目标，先核对有效范围。 | [TodoWrite](https://docs.qoder.com/cli/sdk/references-python) 按工具定义维护清单，核对权限和返回事件。 |
-| Codex | [Goal](https://developers.openai.com/cookbook/examples/codex/using_goals_in_codex) 在顶层 `goals` 命名空间或 Code Mode 工具目录按完整名称核查 `get_goal`、`create_goal`、`update_goal`，包括 `goals__` 前缀；当前宿主提供延迟加载入口时实际查找并加载 schema。能查先调用 `get_goal`，有匹配目标则复用，查无且有授权才调用 `create_goal`，再读回 threadId、objective、active。一次搜索或配置开关只作线索。工具缺席或受限时继续核实[其他原生入口](#其他原生入口)。update_goal 只改允许的状态。 | update_plan 提交完整 plan，每项 step、status，完成用 completed，最多一个 in_progress。成功返回空对象时保存调用及成功事件，见[回执](workflow-control.md#清单建立与同步)。 |
+| Codex | [Goal](https://developers.openai.com/cookbook/examples/codex/using_goals_in_codex) 在顶层 `goals` 命名空间或 Code Mode 工具目录按完整名称核查 `get_goal`、`create_goal`、`update_goal`，包括 `goals__` 前缀；当前宿主提供延迟加载入口时实际查找并加载 schema。能查先调用 `get_goal`，有匹配目标则复用，查无且有授权才调用 `create_goal`，再读回 threadId、objective、active。update_goal 只改允许的状态。同时核实 [Codex 原生写入工具](#codex-原生写入工具)和[其他原生入口](#其他原生入口)。一次搜索或配置开关只作线索。 | update_plan 提交完整 plan，每项 step、status，完成用 completed，最多一个 in_progress。成功返回空对象时保存调用及成功事件，见[回执](workflow-control.md#清单建立与同步)。 |
 | Hermes | [用户命令 /goal show、/goal](https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/user-guide/features/goals.md) 核对当前会话，勿把后台看板当作当前目标。 | [todo](https://github.com/NousResearch/hermes-agent/blob/main/tools/todo_tool.py) 核对整表返回，支持时按 ID 合并，留意默认替换行为。 |
 | Cursor | [用户命令 /goal](https://cursor.com/changelog/08-19-26) 指定长期目标，确认当前模式能否管理。 | [Agent To-do Lists](https://cursor.com/changelog/1-2) 查实际写入和更新接口，不能只凭面板推断成功。 |
 | Gemini CLI | [/plan](https://geminicli.com/docs/cli/plan-mode/) 进入方案阶段，独立目标能力另查。 | [tracker_create_task、tracker_update_task](https://geminicli.com/docs/tools/tracker/) 等按 ID 跟踪，状态 open、in_progress、blocked、closed。旧版查 [write_todos](https://geminicli.com/docs/tools/todos/)。 |
@@ -36,6 +36,12 @@
 ## 其他原生入口
 
 直接工具和延迟加载未能完成目标交接时，检查宿主是否另有受支持、已授权且能操作**当前会话**的接口。分别核实查询、复用、创建及后续更新。其他线程创建成功仅说明该环境具备能力。禁止另开线程代替当前任务、直接写宿主存储或绕过权限与写入保护。
+
+### Codex 原生写入工具
+
+实际目录可能提供 `codex_goals.set_goal`、`codex_goals.stop_goal`，包括 `mcp__codex_apps__codex_goals_set_goal`、`mcp__codex_apps__codex_goals_stop_goal` 等全名。按当前 schema 定位工具。已实测 `set_goal({"objective":"…"})` 在当前线程创建或替换目标并激活，成功的结构化业务回执是 `{"status":"active"}`。`stop_goal({"outcome":"complete"})` 返回 `{"status":"complete"}`。这两个回执没有 Goal ID 或正文。停止工具还可按实际 schema 标记受阻，禁止猜测状态。
+
+能完成原生读回时走完整路径。确认当前会话的可用入口只支持本项写入时，按[回执模式](execution.md#原生目标回执模式)核实写入条件。缺查询入口时仍要发现创建工具；存在写入能力但结果未知、可能覆盖已有 Goal 或权限不足时，停在原生交接。
 
 ### Codex App Server
 
