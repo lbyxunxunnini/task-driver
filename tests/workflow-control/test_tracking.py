@@ -23,7 +23,7 @@ def ready(mode):
     s.pop('goal_tracking_confirmation_source')
     s['tracking_transfer'] = dict(from_mode='host', to_mode=s['goal_tracking_mode'],
                                   from_plan='plan', to_plan=mode, reason='restricted',
-                                  notice='已说明转接', notice_index=1, transfer_index=2,
+                                  notice='已说明转接', notice_index=2, transfer_index=3,
                                   preserved_state='原映射和进度', lossless=True, conflicts=[])
     tracking_fixture(s)
     return s
@@ -48,7 +48,79 @@ def host_ready(mode='plan'):
     return s
 
 
+def record_fallback_timeline(s, reason):
+    s['tracking_checks'][1].update(index=2, source='实际摘要写入限制回执')
+    s['goal_fallback_check_index'] = 3
+    s['tracking_transfer'].update(reason=reason, notice_index=4, transfer_index=5)
+    s['tracking_receipt'].update(index=6, source='首次原生计划同步回执')
+    s['goal_plan_start'] = dict(index=6, source=s['tracking_receipt']['source'], notice_index=4)
+
+
 class TrackingTests(unittest.TestCase):
+    def test_host_fallback_requires_more_than_a_search_summary(self):
+        s = ready('plan')
+        probe = s['tracking_checks'][0]
+        probe.update(result='unsupported', source='工具名称搜索未匹配', index=1)
+        del probe['goal_evidence']
+        self.assertTrue(controller.host_goal_fallback_errors(s))
+        self.assertFalse(begin(s)['ok'])
+        probe['goal_evidence'] = dict(kind='discovery', inventory='当前工具目录及 schema', inventory_index=0)
+        self.assertFalse(begin(s)['ok'])
+        probe['goal_evidence']['discovery'] = dict(
+            result='no_matching_tool', source='当前工具目录及 schema', index=1)
+        self.assertFalse(begin(s)['ok'])
+        probe['goal_evidence']['discovery']['source'] = '实际延迟加载回执'
+        record_fallback_timeline(s, 'unsupported')
+        del s['goal_fallback_receipt']
+        self.assertFalse(begin(s)['ok'])
+        s['goal_fallback_receipt'] = controller.goal_fallback_receipt(s)
+        self.assertTrue(begin(s)['ok'], begin(s))
+
+    def test_failed_host_goal_operation_needs_followup(self):
+        s = ready('plan')
+        probe = s['tracking_checks'][0]
+        probe.update(result='unavailable', index=1, goal_evidence=dict(
+            kind='operation', operation='create', operation_index=0, receipt='实际创建失败回执'))
+        record_fallback_timeline(s, 'unavailable')
+        self.assertTrue(controller.host_goal_fallback_errors(s))
+        self.assertFalse(begin(s)['ok'])
+        probe['goal_evidence']['followup'] = dict(
+            result='unavailable', index=1, source='读回无目标，宿主确认本轮无法创建')
+        s['goal_fallback_receipt'] = controller.goal_fallback_receipt(s)
+        self.assertTrue(begin(s)['ok'], begin(s))
+
+    def test_requested_native_goal_precedes_initial_plan_sync(self):
+        s = host_ready()
+        s['native_goal_request_source'] = '用户要求使用原生 Goal'
+        self.assertFalse(begin(s)['ok'])
+        s['native_goal_handoff'] = dict(
+            query_source='查询回执', query_index=0, query_result='empty',
+            action='create', action_source='创建回执', action_index=1,
+            readback_source='状态回执', readback_index=2, status='active')
+        s['tracking_receipt']['index'] = 2
+        s['goal_plan_start'] = dict(index=2, source=s['tracking_receipt']['source'])
+        self.assertFalse(begin(s)['ok'])
+        s['tracking_receipt']['index'] = 3
+        self.assertFalse(begin(s)['ok'])
+        s['goal_plan_start']['index'] = 3
+        self.assertTrue(begin(s)['ok'], begin(s))
+
+    def test_requested_goal_fallback_needs_permission_and_keeps_proof(self):
+        s = ready('plan')
+        s['native_goal_request_source'] = '用户要求使用原生 Goal'
+        self.assertFalse(begin(s)['ok'])
+        s['goal_fallback_authorization_source'] = '用户允许核实不可用后转接'
+        s['goal_fallback_receipt'] = controller.goal_fallback_receipt(s)
+        result = begin(s)
+        self.assertTrue(result['ok'], result)
+        delayed = copy.deepcopy(s)
+        delayed['tracking_transfer']['transfer_index'] = 5
+        delayed['tracking_receipt']['index'] = 6
+        self.assertFalse(begin(delayed)['ok'])
+        s.update(execution_begun=True, execution_receipt=result['execution_receipt'])
+        del s['goal_fallback_receipt']
+        self.assertIn('execution_receipt does not match current authorization', controller.validate(s))
+
     def test_dual_needs_both_receipts_and_actual_success(self):
         s = host_ready()
         s['tracking_receipt'].update(tool_receipt={}, success=True)
@@ -151,6 +223,8 @@ class TrackingTests(unittest.TestCase):
                         question='交付报表？', answer='确认', confirmed_goal='交付报表')))
                     current['tracking_receipt'].update(records.progress(path, dict(record_revision=1, state=current)))
                 old = copy.deepcopy(current)
+                del old['goal_fallback_receipt'], old['goal_fallback_check_index']
+                del old['tracking_checks'][0]['goal_evidence']
                 del old['plan_tracking_mode'], old['tracking_transfer']['from_plan'], old['tracking_transfer']['to_plan']
                 old.update(execution_begun=True, execution_receipt=controller.execution_receipt(old))
                 self.assertEqual([], controller.validate_previous(old))
@@ -199,12 +273,14 @@ class TrackingTests(unittest.TestCase):
         s['tracking_checks'][1]['index'] = 3
         self.assertFalse(begin(s)['ok'])
         s['tracking_checks'][1]['index'] = 0
-        s['tracking_checks'][2]['index'] = 1
+        s['tracking_checks'][2]['index'] = s['tracking_transfer']['notice_index']
         self.assertFalse(begin(s)['ok'])
 
     def test_historical_checks_cannot_be_partially_dropped(self):
         for mode in ('plan', 'conversation'):
             old = ready(mode)
+            del old['goal_fallback_receipt'], old['goal_fallback_check_index']
+            del old['tracking_checks'][0]['goal_evidence']
             old['goal_tracking_mode'] = mode
             del old['plan_tracking_mode']
             old['tracking_transfer'].update(to_mode=mode)
@@ -224,6 +300,7 @@ class TrackingTests(unittest.TestCase):
         old = ready('plan')
         old.update(execution_begun=True, execution_receipt=begin(old)['execution_receipt'])
         del old['tracking_receipt'], old['tracking_checks'], old['plan_tracking_mode']
+        del old['goal_fallback_receipt'], old['goal_fallback_check_index']
         old['goal_tracking_mode'] = 'plan'
         old['tracking_transfer'].update(to_mode='plan')
         old['execution_receipt'] = controller.execution_receipt(old)
@@ -289,8 +366,9 @@ class TrackingTests(unittest.TestCase):
                 if revision > 1:
                     self.assertTrue(controller.check_live_progress(s))
                 revision += 1
-                s['tracking_receipt'] = dict(receipt, mode='markdown', index=revision, source=f'写入读回 #{revision}')
+                s['tracking_receipt'] = dict(receipt, mode='markdown', index=revision + 2, source=f'写入读回 #{revision}')
                 if status == 'pending':
+                    s['goal_plan_start'] = dict(index=revision + 2, source=s['tracking_receipt']['source'], notice_index=2)
                     self.assertFalse(begin(s)['ok'])
                 s['tracking_receipt']['message'] = receipt['checklist']
                 if status == 'pending':

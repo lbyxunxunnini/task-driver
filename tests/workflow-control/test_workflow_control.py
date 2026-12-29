@@ -208,11 +208,26 @@ def tracking_fixture(s):
     s['tracking_checks'] = [dict(mode=name, source='工具及权限查询', result='restricted',
                                  reason='当前环境受限', index=0)
                             for name in checks]
-    index = s.get('tracking_receipt', {}).get('index', 1) + 1
+    if goal != 'host':
+        s['tracking_checks'][0]['goal_evidence'] = dict(
+            kind='restriction', authority='host', scope='native_goal_unavailable',
+            restriction='测试宿主声明不支持独立目标管理')
+        s['goal_fallback_check_index'] = 1
+        s['goal_fallback_receipt'] = controller.goal_fallback_receipt(s)
+    else:
+        s.pop('goal_fallback_check_index', None)
+        s.pop('goal_fallback_receipt', None)
+        if 'native_goal_request_source' not in s:
+            s.pop('goal_plan_start', None)
+    index = s.get('tracking_receipt', {}).get('index', 3) + 1
     s['tracking_receipt'] = dict(mode=mode, source=f'实际更新或展示 #{index}', index=index,
                                  readback=readback, message=controller.tracking_list(readback))
     if mode == 'plan':
         s['tracking_receipt']['tool_receipt'] = '计划工具更新成功'
+    if goal != 'host':
+        s.setdefault('goal_plan_start', dict(index=index, source=s['tracking_receipt']['source']))
+        if isinstance(s.get('tracking_transfer'), dict) and 'notice_index' not in s['goal_plan_start']:
+            s['goal_plan_start']['notice_index'] = s['tracking_transfer']['notice_index']
 
 
 def refresh_execution(s):
@@ -5448,8 +5463,9 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
         current.pop('goal_tracking_confirmation_source')
         current.update(execution_reset_source='能力查询回执',
                        tracking_transfer=dict(from_mode='host', to_mode='conversation', from_plan='plan', to_plan='conversation', reason='restricted',
-                                              notice='已说明限制', notice_index=1, transfer_index=2,
+                                              notice='已说明限制', notice_index=2, transfer_index=3,
                                               preserved_state='原目标映射与进度', lossless=True, conflicts=[]))
+        current['goal_plan_start']['notice_index'] = 2
         result = controller.begin_execution(current, old)
         self.assertTrue(result['ok'], result)
         self.assertNotEqual(result['execution_receipt'], old['execution_receipt'])
@@ -5462,7 +5478,7 @@ class RecoveryAndToolWaitTests(unittest.TestCase):
         reused['tracking_transfer']['notice'] = '新通知'
         self.assertTrue(controller.begin_execution(reused, installed)['ok'])
         for key, value in [('reason','missing_permission'), ('conflicts',['冲突']), ('lossless',False), ('notice',''),
-                           ('notice_index',2), ('transfer_index',0), ('notice_index',True)]:
+                           ('notice_index',3), ('transfer_index',0), ('notice_index',True)]:
             bad = copy.deepcopy(current)
             bad['tracking_transfer'][key] = value
             result = controller.begin_execution(bad, old)
