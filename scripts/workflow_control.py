@@ -10,6 +10,7 @@ sys.dont_write_bytecode = True
 import argparse
 from copy import deepcopy
 import json
+import os
 import re
 from pathlib import Path
 
@@ -959,7 +960,60 @@ def host_goal_fallback_errors(s):
     return ['host Goal fallback requires verified discovery, a failed operation with follow-up, or an applicable restriction']
 
 
-def goal_fallback_receipt(s):
+def native_route_errors(s):
+    """Check event references for a new transfer, not the truth of host output."""
+    probe = host_goal_probe(s)
+    evidence = probe.get('goal_evidence') if probe else None
+    if not isinstance(evidence, dict):
+        return ['missing native Goal evidence']
+    if evidence.get('kind') == 'restriction' and evidence.get('authority') == 'user':
+        return []
+    context = evidence.get('context_id')
+    thread = os.environ.get('CODEX_THREAD_ID')
+    if not nonempty_text(context) or (thread and context != thread):
+        return ['native Goal evidence must belong to the current context']
+    if evidence.get('kind') == 'restriction':
+        if nonempty_text(evidence.get('event_id')):
+            return []
+        return ['a host-wide Goal restriction requires its host event reference']
+
+    routes = evidence.get('routes')
+    if not isinstance(routes, dict) or set(routes) != {'direct', 'deferred', 'alternate'}:
+        return ['native Goal checks require the current context and route events']
+    failed = []
+    for name in ('direct', 'deferred', 'alternate'):
+        event = routes.get(name)
+        if (not isinstance(event, dict) or not nonempty_text(event.get('event_id'))
+                or event.get('context_id') != context
+                or type(event.get('index')) is not int or type(probe.get('index')) is not int
+                or not 0 <= event['index'] <= probe['index']
+                or event.get('result') not in ('absent', 'restricted', 'unavailable')):
+            return ['missing or unresolved native Goal route: ' + name]
+        if event['result'] == 'unavailable':
+            failed.append(event)
+    if len({event['event_id'] for event in routes.values()}) != len(routes):
+        return ['native Goal routes need distinct evidence references']
+    if evidence.get('kind') == 'discovery':
+        discovery = evidence.get('discovery')
+        if (failed or not isinstance(discovery, dict)
+                or routes['direct']['index'] != evidence.get('inventory_index')
+                or routes['deferred']['index'] != discovery.get('index')):
+            return ['Goal discovery requires distinct directory and discovery events; failures need follow-up']
+    elif evidence.get('kind') == 'operation':
+        followup = evidence.get('followup')
+        if (not isinstance(followup, dict) or type(followup.get('index')) is not int
+                or not nonempty_text(followup.get('event_id'))
+                or followup.get('context_id') != context
+                or followup.get('goal_state') not in ('empty', 'not_reusable')
+                or not any(event['index'] == evidence.get('operation_index')
+                           and event['event_id'] == evidence.get('operation_event_id') for event in failed)
+                or any(event['index'] >= followup['index'] or event['event_id'] == followup['event_id']
+                       for event in failed)):
+            return ['failed native Goal operation requires a linked, resolved follow-up in the same context']
+    return []
+
+
+def goal_fallback_receipt(s, *, existing=False):
     if s.get('goal_tracking_mode') not in GOAL_TRACKING_FALLBACK_MODES:
         raise ValueError('goal-fallback-check requires a proposed local goal_tracking_mode')
     errors = host_goal_fallback_errors(s)
@@ -968,6 +1022,10 @@ def goal_fallback_receipt(s):
     local_id = goals.get('local_goal_id') if isinstance(goals, dict) else None
     if errors:
         raise ValueError(errors[0])
+    if not existing:
+        errors = native_route_errors(s)
+        if errors:
+            raise ValueError(errors[0])
     if not (probe and nonempty_text(s.get('task_id')) and nonempty_text(local_id)):
         raise ValueError('goal-fallback-check requires task_id and goals.local_goal_id')
     index = s.get('goal_fallback_check_index')
@@ -998,7 +1056,9 @@ def goal_handoff_errors(s):
     first = start['index']
     if fallback:
         try:
-            expected = goal_fallback_receipt(s)
+            # Check the original receipt here. begin_execution separately requires
+            # current route evidence unless renewing an unchanged transfer.
+            expected = goal_fallback_receipt(s, existing=True)
         except ValueError as exc:
             return [str(exc)]
         if s['goal_fallback_receipt'] != expected:
@@ -3345,6 +3405,8 @@ def begin_execution(s, previous=None):
     if s.get('goal_tracking_mode') in GOAL_TRACKING_FALLBACK_MODES and not unchanged_fallback:
         if 'goal_fallback_receipt' not in s:
             errors.append('new local Goal tracking requires a goal-fallback-check receipt')
+        else:
+            errors.extend(native_route_errors(s))
     if isinstance(s.get('gates'), dict):
         errors.extend(validate_authorization_evidence(s))
     plan = s.get('plan')

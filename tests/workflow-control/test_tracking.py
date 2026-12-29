@@ -1,5 +1,6 @@
 import copy
 import json
+from unittest.mock import patch
 from pathlib import Path
 import subprocess
 import sys
@@ -48,6 +49,13 @@ def host_ready(mode='plan'):
     return s
 
 
+def route_events():
+    return dict(context_id='T1', routes={
+        name: dict(context_id='T1', event_id=name + '-event', index=index, result='absent')
+        for name, index in [('direct', 0), ('deferred', 1), ('alternate', 1)]
+    })
+
+
 def record_fallback_timeline(s, reason):
     s['tracking_checks'][1].update(index=2, source='实际摘要写入限制回执')
     s['goal_fallback_check_index'] = 3
@@ -57,6 +65,11 @@ def record_fallback_timeline(s, reason):
 
 
 class TrackingTests(unittest.TestCase):
+    def setUp(self):
+        context = patch.dict('os.environ', CODEX_THREAD_ID='T1')
+        context.start()
+        self.addCleanup(context.stop)
+
     def test_host_fallback_requires_more_than_a_search_summary(self):
         s = ready('plan')
         probe = s['tracking_checks'][0]
@@ -64,7 +77,7 @@ class TrackingTests(unittest.TestCase):
         del probe['goal_evidence']
         self.assertTrue(controller.host_goal_fallback_errors(s))
         self.assertFalse(begin(s)['ok'])
-        probe['goal_evidence'] = dict(kind='discovery', inventory='当前工具目录及 schema', inventory_index=0)
+        probe['goal_evidence'] = dict(kind='discovery', inventory='当前工具目录及 schema', inventory_index=0, **route_events())
         self.assertFalse(begin(s)['ok'])
         probe['goal_evidence']['discovery'] = dict(
             result='no_matching_tool', source='当前工具目录及 schema', index=1)
@@ -80,12 +93,78 @@ class TrackingTests(unittest.TestCase):
         s = ready('plan')
         probe = s['tracking_checks'][0]
         probe.update(result='unavailable', index=1, goal_evidence=dict(
-            kind='operation', operation='create', operation_index=0, receipt='实际创建失败回执'))
+            kind='operation', operation='create', operation_index=0, receipt='实际创建失败回执',
+            operation_event_id='direct-event', **route_events()))
+        probe['goal_evidence']['routes']['direct']['result'] = 'unavailable'
         record_fallback_timeline(s, 'unavailable')
         self.assertTrue(controller.host_goal_fallback_errors(s))
         self.assertFalse(begin(s)['ok'])
         probe['goal_evidence']['followup'] = dict(
-            result='unavailable', index=1, source='读回无目标，宿主确认本轮无法创建')
+            result='unavailable', index=1, source='读回无目标，宿主确认本轮无法创建',
+            event_id='readback', context_id='T1', goal_state='empty')
+        s['goal_fallback_receipt'] = controller.goal_fallback_receipt(s)
+        self.assertTrue(begin(s)['ok'], begin(s))
+
+        for key, value in [('event_id', 'direct-event'), ('goal_state', 'unknown'),
+                           ('goal_state', 'matched'), ('context_id', 'T2'), ('index', None)]:
+            bad = copy.deepcopy(s)
+            bad['tracking_checks'][0]['goal_evidence']['followup'][key] = value
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                controller.goal_fallback_receipt(bad)
+            self.assertFalse(begin(bad)['ok'])
+
+        evidence = probe['goal_evidence']
+        evidence['routes']['alternate'].update(result='unavailable', index=0)
+        evidence['followup']['event_id'] = evidence['routes']['alternate']['event_id']
+        with self.assertRaises(ValueError):
+            controller.goal_fallback_receipt(s)
+        s['goal_fallback_receipt'] = controller.goal_fallback_receipt(s, existing=True)
+        self.assertFalse(begin(s)['ok'])
+
+    def test_alternate_native_route_cannot_be_skipped_or_unresolved(self):
+        s = ready('plan')
+        probe = s['tracking_checks'][0]
+        record_fallback_timeline(s, 'unsupported')
+        for result in (None, 'available', 'unknown', 'busy', 'unavailable', 'absent'):
+            evidence = dict(kind='discovery', inventory='A', inventory_index=0,
+                            discovery=dict(result='no_matching_tool', source='B', index=1))
+            probe.update(result='unsupported', index=1, goal_evidence=evidence)
+            if result:
+                evidence.update(route_events())
+                evidence['routes']['alternate']['result'] = result
+            if result == 'absent':
+                evidence['routes']['alternate']['context_id'] = 'T2'
+            with self.subTest(result=result), self.assertRaises(ValueError):
+                controller.goal_fallback_receipt(s)
+            # Recreate the old receipt from the same input, not a stale mismatch.
+            s['goal_fallback_receipt'] = controller.goal_fallback_receipt(s, existing=True)
+            self.assertFalse(begin(s)['ok'])
+        evidence['routes']['alternate'] = evidence['routes']['deferred'].copy()
+        with self.assertRaises(ValueError):
+            controller.goal_fallback_receipt(s)
+        s['goal_fallback_receipt'] = controller.goal_fallback_receipt(s, existing=True)
+        self.assertFalse(begin(s)['ok'])
+        evidence['routes']['alternate']['event_id'] = 'alternate-event'
+        s['goal_fallback_receipt'] = controller.goal_fallback_receipt(s)
+        self.assertTrue(begin(s)['ok'], begin(s))
+
+    def test_entire_receipt_from_other_thread_is_not_local_proof(self):
+        s = ready('plan')
+        with patch.dict('os.environ', CODEX_THREAD_ID='T2'):
+            with self.assertRaises(ValueError):
+                controller.goal_fallback_receipt(s)
+            self.assertFalse(begin(s)['ok'])
+        self.assertTrue(begin(s)['ok'], begin(s))
+
+    def test_host_restriction_requires_host_event_for_new_transfer(self):
+        s = ready('plan')
+        evidence = s['tracking_checks'][0]['goal_evidence']
+        del evidence['event_id']
+        with self.assertRaises(ValueError):
+            controller.goal_fallback_receipt(s)
+        s['goal_fallback_receipt'] = controller.goal_fallback_receipt(s, existing=True)
+        self.assertFalse(begin(s)['ok'])
+        evidence.update(authority='user', scope='native_goal_disallowed', restriction='用户禁止原生目标')
         s['goal_fallback_receipt'] = controller.goal_fallback_receipt(s)
         self.assertTrue(begin(s)['ok'], begin(s))
 

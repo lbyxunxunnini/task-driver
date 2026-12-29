@@ -17,7 +17,7 @@
 | Claude Code | [用户命令 /goal](https://code.claude.com/docs/en/goal) 可查看和设置，重新设置会替换原目标。不要用模型生成命令代替用户操作。 | [TaskList、TaskGet、TaskCreate、TaskUpdate](https://code.claude.com/docs/en/tools-reference) 按 ID 操作。另一种配置提供 TodoWrite 整表。模型或配置可能隐藏工具，按需发现。EnterPlanMode 和 ExitPlanMode 用于规划和审批。 |
 | CodeBuddy | [CLI /goal](https://www.codebuddy.cn/docs/cli/goal) 由用户设置或查看完成条件。 | [任务工具](https://www.codebuddy.cn/docs/cli/tools-reference) 查 TaskList、TaskGet，按 TaskCreate 返回 ID 用 TaskUpdate 更新，复查列表。 |
 | Qoder | [CLI /goal](https://docs.qoder.com/cli/goal-reference) 可替换当前目标，先核对有效范围。 | [TodoWrite](https://docs.qoder.com/cli/sdk/references-python) 按工具定义维护清单，核对权限和返回事件。 |
-| Codex | [Goal](https://developers.openai.com/cookbook/examples/codex/using_goals_in_codex) 在顶层 `goals` 命名空间或 Code Mode 工具目录按完整名称核查 `get_goal`、`create_goal`、`update_goal`，包括 `goals__` 前缀；当前宿主提供延迟加载入口时实际查找并加载 schema。能查先调用 `get_goal`，有匹配目标则复用，查无且有授权才调用 `create_goal`，再读回 threadId、objective、active。一次搜索或配置开关只作线索。update_goal 只改允许的状态。 | update_plan 提交完整 plan，每项 step、status，完成用 completed，最多一个 in_progress。成功返回空对象时保存调用及成功事件，见[回执](workflow-control.md#清单建立与同步)。 |
+| Codex | [Goal](https://developers.openai.com/cookbook/examples/codex/using_goals_in_codex) 在顶层 `goals` 命名空间或 Code Mode 工具目录按完整名称核查 `get_goal`、`create_goal`、`update_goal`，包括 `goals__` 前缀；当前宿主提供延迟加载入口时实际查找并加载 schema。能查先调用 `get_goal`，有匹配目标则复用，查无且有授权才调用 `create_goal`，再读回 threadId、objective、active。一次搜索或配置开关只作线索。工具缺席或受限时继续核实[其他原生入口](#其他原生入口)。update_goal 只改允许的状态。 | update_plan 提交完整 plan，每项 step、status，完成用 completed，最多一个 in_progress。成功返回空对象时保存调用及成功事件，见[回执](workflow-control.md#清单建立与同步)。 |
 | Hermes | [用户命令 /goal show、/goal](https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/user-guide/features/goals.md) 核对当前会话，勿把后台看板当作当前目标。 | [todo](https://github.com/NousResearch/hermes-agent/blob/main/tools/todo_tool.py) 核对整表返回，支持时按 ID 合并，留意默认替换行为。 |
 | Cursor | [用户命令 /goal](https://cursor.com/changelog/08-19-26) 指定长期目标，确认当前模式能否管理。 | [Agent To-do Lists](https://cursor.com/changelog/1-2) 查实际写入和更新接口，不能只凭面板推断成功。 |
 | Gemini CLI | [/plan](https://geminicli.com/docs/cli/plan-mode/) 进入方案阶段，独立目标能力另查。 | [tracker_create_task、tracker_update_task](https://geminicli.com/docs/tools/tracker/) 等按 ID 跟踪，状态 open、in_progress、blocked、closed。旧版查 [write_todos](https://geminicli.com/docs/tools/todos/)。 |
@@ -32,3 +32,14 @@
 | DeepSeek Harness | [get_goal → create_goal → get_goal](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/goal/README.md)，update_goal 使用最新 goal_id、revision、action。自动续跑需另查。 | [todo_write](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/todo/README.md) 提交完整 todos，含 content、status，完成用 completed。核对会话事件。 |
 | WorkBuddy | [任务栏](https://www.workbuddy.cn/docs/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/Task-Bar) 新建工作任务不等于当前会话目标，另查目标接口。 | [计划和任务清单事件](https://open.workbuddy.cn/docs/openapi) 可用于核对同一产物的变化，接收事件不等于有写权限。 |
 | TRAE | [用户命令 /goal](https://docs.trae.cn/ide_built-in-workflows) 受智能体与工作模式限制。 | [/Plan、/Spec](https://docs.trae.cn/work_spec-and-plan?_lang=zh) 区分审批和实际可更新任务。已有 tasks.md 和 checklist.md 时按许可复用，不以方案生成代替进度更新。 |
+
+## 其他原生入口
+
+直接工具和延迟加载未能完成目标交接时，检查宿主是否另有受支持、已授权且能操作**当前会话**的接口。分别核实查询、复用、创建及后续更新。其他线程创建成功仅说明该环境具备能力。禁止另开线程代替当前任务、直接写宿主存储或绕过权限与写入保护。
+
+### Codex App Server
+
+1. 本机允许调用时，按已安装版本的 [App Server 协议](https://developers.openai.com/codex/app-server/) 检查已有连接或受支持的本地代理。可在临时目录用 `codex app-server generate-json-schema --experimental --out <目录>` 查方法和参数。schema 存在不能证明当前连接可写。禁止探查私有套接字、改配置或抢占写入权。
+2. 在允许的连接上完成 `initialize`、`initialized`，以宿主提供的当前线程 ID（如 `CODEX_THREAD_ID`）调用 `thread/read` 核对身份，再用 `thread/goal/get` 传 `threadId`。子代理尤其要排除继承父线程 ID 的情况。无法核实归属就不写。匹配的有效目标优先复用，冲突或未知时按[交接规则](execution.md#宿主目标工具协议)处理。
+3. 仅在查空、当前线程授权明确且可安全写入时，用 `thread/goal/set` 传同一 `threadId`、确认后的 `objective` 和 `status: active`，按实际授权来源和 schema 填 `origin`，禁止把自动动作标为用户指令。set 可能替换目标，禁止盲写。独立调用 `thread/goal/get` 核对 `goal.threadId`、正文和状态；后续只在原流程允许时更新状态并读回。
+4. 新启动的服务可能只能读取桌面活跃线程。遇到写入占用先读回，再核实原连接或受支持的代理能否完成操作，不重复 set，不停止原进程。只读成功、一次占用、代理暂时断连都不能单独证明无法创建。尚能恢复、工具仍在运行或写入结果未知时暂停交接。确认当前线程确无可用路径才按[降级预检](workflow-control.md#清单建立与同步)处理。

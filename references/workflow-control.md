@@ -262,7 +262,13 @@ python3 /absolute/path/task-driver/scripts/workflow_control.py next \
 - `kind: operation` 对应 `unavailable | restricted`。填实际失败的 `operation: query | reuse | create`、`receipt`、`operation_index`，再填 `followup` 的 `result: unavailable | restricted`、`source`、`index`，引用随后实际读回、按 schema 恢复或核实其它原生路径的结果。状态未知、已有目标冲突或仍能恢复时暂停。
 - `kind: restriction` 对应 `restricted`。宿主限制须覆盖原生目标管理，填 `authority: host` 和 `scope: native_goal_unavailable`。用户明确排除原生目标时填 `authority: user` 和 `scope: native_goal_disallowed`。`restriction` 引用实际适用的限制。只有单项操作受限时先实际核实其余路径；未获创建授权时单独等待授权。
 
-先传 `task_id`、`goals.local_goal_id`、拟用 `goal_tracking_mode`、实际 `tracking_checks` 和本次预检的 `goal_fallback_check_index` 到 `python3 scripts/workflow_control.py goal-fallback-check --state -`。指定原生载体时同时传 `native_goal_request_source` 和 `goal_fallback_authorization_source`，后者引用用户已有的条件降级许可或本次明确答复。保留实际返回的 `goal_fallback_receipt`；主控仍须回查真实事件和用户许可，才可告知、转接及同步执行计划。新的本地 Goal 跟踪必须把同一回执交给 `begin`。旧任务如持有有效开工回执且目标载体、ID 和实际降级依据沿用，续签兼容旧格式。
+新降级的取证要求（预检和新开工均核对）：
+
+- discovery 和 operation 在 `goal_evidence` 填当前会话标识 `context_id` 及 `routes`。后者按 `direct`、`deferred`、`alternate` 分别记录直接工具、延迟发现、[其他原生入口](host-capabilities.md#其他原生入口)。每项填同一 `context_id`、实际 `event_id`、不晚于 host 检查的 `index`、`result: absent | restricted | unavailable`（无入口、确认受限、调用失败并经核实不可用）。各路引用须不同，同一宿主输出覆盖多路时分别定位到对应结果。同类多入口逐一核对后引用汇总事件。任一可用就走原生，未知、仍可恢复或缺证时停在交接。
+- discovery 的前两项事件分别对应目录和发现序号，引用不同事件。实际调用失败走 operation，`operation_event_id` 和操作序号对应失败项，`followup` 补同一 `context_id`、独立 `event_id` 及 `goal_state: empty | not_reusable`，不得复用任何失败事件，在所有失败之后核实无目标或确认无法复用且无冲突。仅查空不能证明不能创建。
+- restriction 中宿主明确限制整项能力时附当前 `context_id` 和宿主 `event_id`，单个入口缺席或失败不能当作整项限制。用户明确禁止时引用原消息，无需尝试被禁止的操作。Codex 提供 `CODEX_THREAD_ID` 时，预检和首次开工会将其与 `context_id` 对照；其他环境使用可定位当前会话的真实标识。事件标识可用可定位的真实回执位置，禁止用自行编写的结论替代。脚本只核对结构、关联和顺序，主控必须回查对应原始输出及适用范围。
+
+先传 `task_id`、`goals.local_goal_id`、拟用 `goal_tracking_mode`、实际 `tracking_checks` 和本次预检的 `goal_fallback_check_index` 到 `python3 scripts/workflow_control.py goal-fallback-check --state -`。指定原生载体时同时传 `native_goal_request_source` 和 `goal_fallback_authorization_source`，后者引用用户已有的条件降级许可或本次明确答复。仅授权实施或创建目标不能替代指定载体的变更许可。保留实际返回的 `goal_fallback_receipt`；主控仍须回查真实事件和用户许可，才可告知、转接及同步执行计划。新的本地 Goal 跟踪必须把同一回执交给 `begin`。旧任务如持有有效开工回执且目标载体、ID 和实际降级依据沿用，续签兼容旧格式。
 
 将当前状态传给 `python3 scripts/workflow_control.py tracking-draft --state -`。返回 `checklist` 和规范化 `draft`，后者含 `local_goal_id`、按原序的 `steps`（id、action、status 和已有 reason、evidence、meaning_revision）、按目标 ID 索引验收条件的 `targets`。只使用安全证据引用。草稿不证明实际送达。核实真实载体及实际进度后按此结构填 `readback`，不把清单勾选当作目标验收。所有模式开工前都要实际展示完整的 `checklist`，将实发正文填入 `tracking_receipt.message`，回查真实送达位置。任一路使用对话时，后续每次同步也需提供实发正文。各模式另有以下要求。
 

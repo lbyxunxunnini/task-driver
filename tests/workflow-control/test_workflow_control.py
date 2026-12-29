@@ -1,6 +1,7 @@
 import copy
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -211,6 +212,7 @@ def tracking_fixture(s):
     if goal != 'host':
         s['tracking_checks'][0]['goal_evidence'] = dict(
             kind='restriction', authority='host', scope='native_goal_unavailable',
+            context_id=os.environ.get('CODEX_THREAD_ID') or 'T1', event_id='host-capabilities-1',
             restriction='测试宿主声明不支持独立目标管理')
         s['goal_fallback_check_index'] = 1
         s['goal_fallback_receipt'] = controller.goal_fallback_receipt(s)
