@@ -342,13 +342,126 @@ def has_goal_evidence(records, goal, product):
     covered = set()
     for row in records:
         if (evidence_record_errors(row) or row.get('result') != 'pass'
-                or row.get('product') != product or not nonempty_text(row.get('action'))):
+                or not evidence_applies_to_product(row, product) or not nonempty_text(row.get('action'))):
             return False
         ids = row.get('condition_ids', [goal['id']] if 'conditions' not in goal else [])
         if not valid_ids(ids) or not set(ids) <= conditions.keys():
             return False
         covered.update(ids)
     return covered == conditions.keys()
+
+
+def evidence_applies_to_product(row, product):
+    if row.get('product') == product:
+        return True
+    reuse = row.get('reuse')
+    return (nonempty_text(row.get('product')) and isinstance(reuse, dict)
+            and reuse.get('product') == product
+            and all(nonempty_text(reuse.get(key)) for key in ('source', 'reason')))
+
+
+def acceptance_checks_errors(plan, goals):
+    if not isinstance(plan, dict):
+        return ['plan.acceptance_checks requires a plan']
+    checks = plan.get('acceptance_checks')
+    if checks is None:
+        return []
+    if not isinstance(checks, dict) or not isinstance(goals, dict):
+        return ['plan.acceptance_checks must map current goal IDs to condition checks']
+    rows = goals.get('included')
+    if not isinstance(rows, list):
+        return ['plan.acceptance_checks requires a current goal list']
+    included = {goal['id']: evidence_goal(goals, goal) for goal in rows
+                if isinstance(goal, dict) and nonempty_text(goal.get('id'))}
+    errors = []
+    for goal_id, rows in checks.items():
+        goal = included.get(goal_id, {})
+        conditions = goal.get('conditions', {goal_id: None})
+        if (not goal or not isinstance(rows, dict) or not rows
+                or not isinstance(conditions, dict) or not rows.keys() <= conditions.keys()):
+            errors.append('plan.acceptance_checks must use current condition IDs: ' + goal_id)
+            continue
+        for ident, check in rows.items():
+            if (not isinstance(check, dict)
+                    or check.get('method') not in ('static', 'runtime', 'model', 'simulation', 'user')
+                    or any(key in check and type(check[key]) is not bool for key in ('readback', 'recorded_result'))
+                    or any(key in check and not nonempty_text(check[key]) for key in ('environment', 'model'))):
+                errors.append('invalid acceptance check: ' + goal_id + '/' + ident)
+    return errors
+
+
+def check_run_record(row, required, goal_id, condition_id):
+    location = row.get('result_record')
+    if location is None:
+        return not required
+    if not nonempty_text(location):
+        return False
+    path = Path(location)
+    if not path.is_absolute() or path.suffix != '.json':
+        return False
+    try:
+        with path.open(encoding='utf-8') as stream:
+            actual = json.load(stream)
+    except (OSError, ValueError):
+        return False
+    # Compare structured event references and outcomes, never infer meaning from output text.
+    return (isinstance(actual, dict) and actual.get('goal_id') == goal_id
+            and condition_id in row.get('condition_ids', [])
+            and all(
+        actual.get(key) == row.get(key) for key in (
+            'source', 'product', 'condition_ids', 'method', 'result',
+            'environment', 'model', 'input_source', 'output_source', 'tool_events_source', 'readback_source')))
+
+
+def contradicting_run_records(records, goal_id):
+    failures = []
+    for row in records if isinstance(records, list) else []:
+        if not isinstance(row, dict) or 'result_record' not in row:
+            continue
+        ids = row.get('condition_ids')
+        if not valid_ids(ids) or not check_run_record(row, True, goal_id, ids[0]):
+            failures.append(goal_id + '/' + ','.join(ids) if valid_ids(ids) else goal_id)
+    return failures
+
+
+def matches_acceptance_check(row, check, goal_id, condition_id):
+    method = check['method']
+    if row.get('method') != method:
+        return False
+    if method in ('runtime', 'model', 'simulation'):
+        if not all(nonempty_text(row.get(k)) for k in ('environment', 'input_source', 'output_source')):
+            return False
+    if method == 'model' and not all(nonempty_text(row.get(key)) for key in ('model', 'tool_events_source')):
+        return False
+    if method == 'user' and row.get('kind') != 'user':
+        return False
+    if any(key in check and check[key] != row.get(key) for key in ('environment', 'model')):
+        return False
+    if check.get('readback') is True and not nonempty_text(row.get('readback_source')):
+        return False
+    return check_run_record(row, check.get('recorded_result', False), goal_id, condition_id)
+
+
+def scoped_acceptance_errors(state, goals, only_goal=None):
+    checks = state.get('plan', {}).get('acceptance_checks', {})
+    if not isinstance(checks, dict):
+        return []
+    product = state.get('current_product')
+    evidence = goals.get('evidence_map', {})
+    errors = []
+    for goal_id, conditions in checks.items():
+        if only_goal is not None and goal_id != only_goal:
+            continue
+        rows = evidence.get(goal_id, [])
+        for ident, check in conditions.items():
+            supplied = [row for row in rows if isinstance(row, dict)
+                        and isinstance(row.get('condition_ids', [goal_id]), list)
+                        and ident in row.get('condition_ids', [goal_id])]
+            if not supplied or not all(
+                    row.get('result') == 'pass' and evidence_applies_to_product(row, product)
+                    and matches_acceptance_check(row, check, goal_id, ident) for row in supplied):
+                errors.append('acceptance evidence missing or contradicts the agreed check: ' + goal_id + '/' + ident)
+    return errors
 
 
 def valid_ids(ids):
@@ -453,6 +566,8 @@ def validate_goal_scope(goals, require_completion_evidence=False, allow_empty_in
                 errors.append('goal evidence missing: ' + ident)
             elif not has_goal_evidence(references, evidence_goal(goals, goal), product):
                 errors.append('goal evidence requires a verified observation: ' + ident)
+            errors.extend('original run result contradicts or cannot support acceptance: ' + item
+                          for item in contradicting_run_records(references, ident))
     return errors
 
 
@@ -655,8 +770,11 @@ def validate_completion_accounting(s, goals):
         if not isinstance(evidence_map, dict):
             evidence_map = {}
         missing = [goal['id'] for goal in included_items if isinstance(goal, dict)
-                   and nonempty_text(goal.get('id')) and not has_goal_evidence(
-                       evidence_map.get(goal['id']), evidence_goal(goals, goal), s.get('current_product'))]
+                   and nonempty_text(goal.get('id')) and (not has_goal_evidence(
+                       evidence_map.get(goal['id']), evidence_goal(goals, goal), s.get('current_product'))
+                       or contradicting_run_records(evidence_map.get(goal['id']), goal['id'])
+                       or not acceptance_checks_errors(s.get('plan', {}), goals)
+                       and scoped_acceptance_errors(s, dict(goals, evidence_map=evidence_map), goal['id']))]
         missing_unverified = set(missing) - seen
         if missing_unverified:
             errors.append(
@@ -704,6 +822,9 @@ def validate_plan_steps(plan, require_steps=False, require_complete=False):
         return ['plan.steps must be a list']
     if require_steps and not steps:
         errors.append('presented plan requires at least one numbered step')
+    if 'delivery_step_id' in plan and (not steps or not isinstance(steps[-1], dict)
+            or not nonempty_text(plan['delivery_step_id']) or plan['delivery_step_id'] != steps[-1].get('id')):
+        errors.append('delivery_step_id must identify the confirmed last plan step')
 
     ids, first_unfinished = set(), None
     in_progress_count = 0
@@ -1447,7 +1568,20 @@ def check_live_progress(s):
                 or records.record_revision(record) != receipt.get('revision')
                 or not text.partition(records.START)[0].rstrip().endswith('\n\n' + tracking_list(actual))):
             raise ValueError('summary revision, progress or visible checklist is stale')
-    except (ValueError, OSError) as exc:
+        saved = record['state']
+        if not records.checkpoint_matches_progress(saved, actual):
+            raise ValueError('contradictory main state and progress; recover the last checked execution state')
+        for key in ('phase', 'status', 'execution_begun', 'execution_receipt', 'gates', 'current_product',
+                    'completion_evidence'):
+            if saved.get(key) != s.get(key):
+                raise ValueError('summary main state is stale: ' + key)
+        saved_goals = saved['goals']
+        for key in ('acceptance_checks', 'delivery_step_id'):
+            if saved['plan'].get(key) != s['plan'].get(key):
+                raise ValueError('summary plan is stale: ' + key)
+        if acceptance_evidence_refs(saved_goals) != acceptance_evidence_refs(s['goals']):
+            raise ValueError('summary acceptance evidence is stale')
+    except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
         return ['markdown tracking readback failed: ' + str(exc)]
     return []
 
@@ -1649,8 +1783,11 @@ def validate_execution_entry(s):
             errors.append('execution_begun requires execution_receipt')
         elif receipt != execution_receipt(s):
             prior = s.get('prior_execution_authorization')
-            superseded = (accepting_superseded(s) and isinstance(prior, dict)
-                          and prior.get('task_id') == s.get('task_id') and receipt == prior)
+            superseded = (accepting_superseded(s) and isinstance(prior, dict) and isinstance(receipt, dict)
+                          and prior.get('task_id') == s.get('task_id')
+                          and (receipt == prior or 'confirmed_actions' not in prior and prior == {
+                              key: value for key, value in receipt.items()
+                              if key not in ('confirmed_actions', 'acceptance_checks', 'delivery_step_id')}))
             if not (superseded or receipt_only_acceptance_after_deletion(s, receipt)):
                 errors.append('execution_receipt does not match current authorization')
     elif 'execution_begun' in s and not isinstance(s.get('execution_begun'), bool):
@@ -1723,8 +1860,68 @@ def execution_authorization_payload(s):
     }
 
 
-def execution_receipt(s):
-    return execution_authorization_payload(s)
+def plan_actions(plan):
+    steps = plan.get('steps') if isinstance(plan, dict) else None
+    return {step['id']: step.get('action') for step in steps
+            if isinstance(step, dict) and nonempty_text(step.get('id'))} if isinstance(steps, list) else {}
+
+
+def execution_receipt(s, *, bind_plan=False):
+    receipt = execution_authorization_payload(s)
+    prior = s.get('execution_receipt')
+    if bind_plan or isinstance(prior, dict) and 'confirmed_actions' in prior:
+        receipt['confirmed_actions'] = plan_actions(s.get('plan'))
+        for key in ('acceptance_checks', 'delivery_step_id'):
+            if key in s['plan']:
+                receipt[key] = deepcopy(s['plan'][key])
+    return receipt
+
+
+def execution_plan_change(state, previous=None):
+    if (not isinstance(state, dict) or state.get('phase') != 'execution'
+            or state.get('status') != 'continue' or state.get('interruptions')
+            or execution_restricted(state) or state.get('execution_begun') is not True):
+        return None
+    receipt = state.get('execution_receipt')
+    if not isinstance(receipt, dict):
+        return None
+    plan = state.get('plan')
+    if not isinstance(plan, dict):
+        return None
+    agreed = receipt.get('confirmed_actions')
+    confirmed_checks = receipt.get('acceptance_checks')
+    if isinstance(previous, dict) and previous.get('task_id') == state.get('task_id'):
+        previous_plan = previous.get('plan')
+        if (isinstance(previous_plan, dict) and previous.get('phase') in ('execution', 'verification', 'review')
+                and (previous.get('execution_begun') is True or previous.get('status') == 'continue')):
+            prior_receipt = previous.get('execution_receipt')
+            prior_receipt = prior_receipt if isinstance(prior_receipt, dict) else {}
+            agreed = prior_receipt.get('confirmed_actions', plan_actions(previous_plan))
+            confirmed_checks = prior_receipt.get('acceptance_checks', previous_plan.get('acceptance_checks'))
+        elif agreed is None:
+            agreed = plan_actions(previous_plan)
+    if not isinstance(agreed, dict) or not agreed:
+        return None
+    proposed = plan_actions(plan)
+    changes = [{'step_id': ident, 'confirmed': agreed.get(ident), 'proposed': proposed.get(ident)}
+               for ident in dict.fromkeys([*agreed, *proposed]) if agreed.get(ident) != proposed.get(ident)]
+    checks_changed = confirmed_checks != plan.get('acceptance_checks')
+    prior_plan = previous.get('plan') if isinstance(previous, dict) else None
+    delivery_before = (prior_plan.get('delivery_step_id') if isinstance(prior_plan, dict)
+                       and previous.get('task_id') == state.get('task_id') else receipt.get('delivery_step_id'))
+    delivery_changed = delivery_before != plan.get('delivery_step_id')
+    if not changes and not checks_changed and not delivery_changed:
+        return None
+    return {
+        'action': 'confirm_plan_change', 'changed_steps': changes,
+        **({'acceptance_checks_change': {'confirmed': confirmed_checks, 'proposed': plan.get('acceptance_checks')}}
+           if checks_changed else {}),
+        **({'delivery_step_change': {'confirmed': delivery_before, 'proposed': plan.get('delivery_step_id')}}
+           if delivery_changed else {}),
+        'instruction': ('先核对变化是否影响已确认做法。仅改写措辞时，恢复原执行记录并继续。'
+                        '有实质变化时暂停受影响动作，向用户说明原做法、拟改做法、原因和影响，'
+                        '实际取得明确同意后按局部计划修订重新开工。用户选择原方案时沿用原授权。')
+    }
 
 
 def receipt_only_acceptance_after_deletion(s, receipt):
@@ -1925,7 +2122,7 @@ def validate_previous(s):
     return errors
 
 
-def validate(s, *, historical_fallback=False, before_goal_write=False):
+def validate(s, *, historical_fallback=False, before_goal_write=False, before_plan_sync=False):
     errors = []
     if not isinstance(s, dict):
         return ['checkpoint must be an object']
@@ -2052,6 +2249,10 @@ def validate(s, *, historical_fallback=False, before_goal_write=False):
                         completion_basis == 'user_requested'
                     ),
                 ))
+                check_errors = acceptance_checks_errors(plan, goals)
+                errors.extend(check_errors)
+                if not errors and s.get('status') == 'complete' and completion_basis != 'user_requested':
+                    errors.extend(scoped_acceptance_errors(s, goals))
                 scope_was_presented = (
                     goals.get('presented') is True or
                     any(key in goals for key in (
@@ -2310,7 +2511,8 @@ def validate(s, *, historical_fallback=False, before_goal_write=False):
         if s.get('status') in ('continue', 'complete') and not querying_operation:
             if not before_goal_write:
                 errors.extend(validate_goal_tracking(s, allow_superseded=accepting_superseded(s),
-                                                     established=not historical_fallback, historical=historical_fallback))
+                                                     established=not historical_fallback and not before_plan_sync,
+                                                     historical=historical_fallback))
             errors.extend(validate_execution_entry(s))
             errors.extend(validate_plan_steps(
                 plan,
@@ -2640,7 +2842,7 @@ def validate_step_transition(old_plan, new_plan, revision_source, *, both_execut
 
 
 def validate_transition(previous, current, *, verified_corrections=(), verified_resume=False,
-                        verified_verifications=None, main_record=None):
+                        verified_verifications=None, main_record=None, before_plan_sync=False):
     """Check explicit changes when both snapshots are available; never infer intent."""
     if not isinstance(previous, dict) or not isinstance(current, dict):
         return ['previous and current states must be objects']
@@ -3008,19 +3210,35 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
             errors.append('changed plan evidence requires a new plan_revision_source')
     old_execution_begun = previous.get('execution_begun') is True
     new_execution_begun = current.get('execution_begun') is True
+    previous_plan_fields = old_plan if isinstance(old_plan, dict) else {}
+    current_plan_fields = new_plan if isinstance(new_plan, dict) else {}
     previous_authorization = execution_authorization_payload(previous)
     current_authorization = execution_authorization_payload(current)
     if (new_execution_begun and not old_execution_begun and
             (previous.get('phase') != 'execution' or previous.get('status') != 'continue' or
-             previous_authorization != current_authorization)):
+             previous_authorization != current_authorization or plan_actions(old_plan) != plan_actions(new_plan)
+             or any(previous_plan_fields.get(key) != current_plan_fields.get(key)
+                    for key in ('acceptance_checks', 'delivery_step_id')))):
         errors.append('starting execution requires the matching state used for begin')
     if old_execution_begun and not new_execution_begun:
         if (not isinstance(current.get('execution_reset_source'), str) or
                 not current['execution_reset_source'].strip()):
             errors.append('stopping begun execution requires execution_reset_source')
+    old_receipt = previous.get('execution_receipt')
+    new_receipt = current.get('execution_receipt')
+    if (old_execution_begun and new_execution_begun and isinstance(old_receipt, dict)
+            and 'confirmed_actions' in old_receipt and (
+                not isinstance(new_receipt, dict) or any(
+                    old_receipt.get(key) != new_receipt.get(key)
+                    for key in ('confirmed_actions', 'acceptance_checks', 'delivery_step_id')))):
+        errors.append('keep the confirmed plan and acceptance bindings until an authorized new begin')
+    if (old_execution_begun and new_execution_begun
+            and any(previous_plan_fields.get(key) != current_plan_fields.get(key)
+                    for key in ('acceptance_checks', 'delivery_step_id'))):
+        errors.append('changes to acceptance or delivery steps require the confirmed plan revision')
     if (old_execution_begun and new_execution_begun and
             current.get('execution_receipt') != previous.get('execution_receipt') and
-            current.get('execution_receipt') == current_authorization and
+            current.get('execution_receipt') == execution_receipt(current) and
             previous_authorization != current_authorization):
         errors.append('changed execution authorization requires stopping and a new begin')
     old_scope = previous_authorization['execution_scope']
@@ -3094,7 +3312,7 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
             errors.append('tracking_transfer requires a fresh notice from the previous mode')
     old_receipt = previous.get('tracking_receipt')
     new_receipt = current.get('tracking_receipt')
-    if (old_execution_begun and current.get('plan_tracking_mode') in PLAN_TRACKING_MODES
+    if (not before_plan_sync and old_execution_begun and current.get('plan_tracking_mode') in PLAN_TRACKING_MODES
             and old_carrier == current.get('plan_tracking_mode')
             and isinstance(old_receipt, dict) and isinstance(new_receipt, dict)
             and old_receipt.get('readback') != new_receipt.get('readback')):
@@ -3102,7 +3320,8 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
                 or new_receipt['index'] <= old_receipt['index']
                 or new_receipt.get('source') == old_receipt.get('source')):
             errors.append('changed progress requires a newer tracking event and source')
-    acceptance_after_deletion = receipt_only_acceptance_after_deletion(current, previous_authorization)
+    acceptance_after_deletion = receipt_only_acceptance_after_deletion(
+        current, previous.get('execution_receipt', previous_authorization))
     if old_tracking != new_tracking and not acceptance_after_deletion:
         if old_execution_begun and not new_execution_begun and not current.get('execution_reset_source'):
             errors.append('changed goal tracking requires execution_reset_source')
@@ -3259,6 +3478,14 @@ def has_discussion_coverage(state):
 
 def nonempty_text(value):
     return isinstance(value, str) and bool(value.strip())
+
+
+def acceptance_evidence_refs(goals):
+    fields = ('kind', 'source', 'product', 'result', 'condition_ids', 'result_record', 'reuse', 'input_source',
+              'output_source', 'tool_events_source', 'readback_source', 'model', 'method', 'environment',
+              'after_review')
+    return {ident: [{key: row.get(key) for key in fields} if isinstance(row, dict) else row for row in rows]
+            for ident, rows in (goals.get('evidence_map') or {}).items()}
 
 
 def message_locator(reference, *, explicit_id=False):
@@ -3519,6 +3746,9 @@ def route(s, *, historical_view=False):
         return result
     if isinstance(s, dict) and s.get('status') == 'paused':
         return {'action': 'paused', 'reason': s.get('wait_reason'), 'errors': errors}
+    plan_change = execution_plan_change(s)
+    if plan_change:
+        return plan_change
     if errors:
         return {'action': 'repair_state', 'errors': errors}
     if current_discussion_report(s) and s.get('discussion_report_delivery_source'):
@@ -3788,6 +4018,7 @@ def begin_execution(s, previous=None):
             for step in progressed:
                 old = old_steps.get(step.get('id'), {})
                 if (old.get('meaning_revision') != step.get('meaning_revision') or
+                        old.get('action') != step.get('action') or
                         old.get('status') != step.get('status') or
                         old.get('evidence') != step.get('evidence')):
                     errors.append('renewed begin must preserve evidenced progress: ' + str(step.get('id')))
@@ -3800,7 +4031,7 @@ def begin_execution(s, previous=None):
     return {
         'ok': True,
         'action': 'begin_execution',
-        'execution_receipt': execution_receipt(s),
+        'execution_receipt': execution_receipt(s, bind_plan=True),
         'step_ids': [
             step.get('id') for step in s.get('plan', {}).get('steps', [])
             if isinstance(step, dict)
@@ -3822,6 +4053,12 @@ def validate_execution_confirmation(previous, current, *, renewing):
     del new['goals']['local_goal_id']
     errors = []
     changed_content = [key for key in ('plan', 'goals') if old[key] != new[key]]
+    previous_plan = previous.get('plan') if isinstance(previous.get('plan'), dict) else {}
+    current_plan = current.get('plan') if isinstance(current.get('plan'), dict) else {}
+    if (plan_actions(previous_plan) != plan_actions(current_plan)
+            or any(previous_plan.get(key) != current_plan.get(key) for key in ('acceptance_checks', 'delivery_step_id'))):
+        if 'plan' not in changed_content:
+            changed_content.append('plan')
     if not renewing and changed_content:
         errors.append('first begin requires the same plan and goals as previously presented')
     if renewing:
@@ -3874,6 +4111,59 @@ def validate_authorization_evidence(state):
 def review_matches_draft(reply, review):
     return (nonempty_text(reply) and isinstance(review, dict)
             and review.get('actual_reply_reviewed') is True)
+
+
+def validate_acceptance_final(state, reply, payload):
+    """Check final acceptance by phase, including historical plans using the original evidence map."""
+    phase = state.get('phase')
+    if phase not in ('execution', 'verification', 'review'):
+        return [], None
+    if phase == 'execution' and state.get('status') == 'complete':
+        return ['send the acceptance report from verification or review'], 'not_passed'
+    review = payload.get('semantic_review')
+    stage_only = (phase == 'execution' or state.get('status') not in ('continue', 'complete')
+                  or state.get('completion_basis') == 'user_requested')
+    checks = ('claims_match_scope', 'no_acceptance_claim') if stage_only else (
+        'actual_evidence_checked', 'claims_match_scope')
+    errors = validate_semantic_review(review, 'acceptance', extra_checks=checks)
+    if not review_matches_draft(reply, review):
+        errors.append('acceptance review must cover the actual report')
+    if stage_only:
+        if state.get('completion_basis') == 'user_requested' and state.get('status') != 'complete':
+            errors.append('early close requires its actual completion report')
+        return errors, 'not_passed'
+    goals = state.get('goals')
+    if not isinstance(goals, dict) or goals.get('presented') is not True:
+        return errors + ['acceptance requires the presented goals'], 'not_passed'
+    errors.extend(validate_goal_scope(goals, require_completion_evidence=True, product=state.get('current_product')))
+    if not errors:
+        errors.extend(scoped_acceptance_errors(state, goals))
+        sources = {ident: sorted({row['source'] for row in rows})
+                   for ident, rows in goals['evidence_map'].items()}
+        if review.get('product') != state.get('current_product') or review.get('evidence_sources') != sources:
+            errors.append('acceptance review must cite the current product and checked evidence sources')
+    if any(op.get('blocks_completion', True) is not False and op.get('status') in ('unknown', 'running', 'failed')
+           for op in operations_by_id(state).values()):
+        errors.append('unresolved operation prevents acceptance')
+    if any(row.get('status') == 'pending' and row.get('blocks_completion', True) is not False
+           for row in state.get('decisions', [])):
+        errors.append('pending decision prevents acceptance')
+    errors.extend(completion_review_errors(state))
+    if state.get('execution_occurred') or state.get('plan_required', True):
+        plan = state['plan']
+        delivery_step = payload.get('delivery_step_id')
+        require_steps = True
+        if delivery_step is not None:
+            steps = plan.get('steps', [])
+            if (delivery_step != plan.get('delivery_step_id') or not steps
+                    or steps[-1]['id'] != delivery_step or steps[-1]['status'] != 'in_progress'):
+                errors.append('only the in-progress final delivery step may await actual sending')
+            else:
+                plan = dict(plan, steps=steps[:-1])
+                plan.pop('delivery_step_id')
+                require_steps = False
+        errors.extend(validate_plan_steps(plan, require_steps=require_steps, require_complete=True))
+    return errors, 'not_passed' if errors else 'passed'
 
 
 def discussion_reviewer_errors(state, review):
@@ -5099,6 +5389,12 @@ def main():
                                                        previous=previous))
             errors.extend(validate_plan_final(state, draft_reply, payload, routed))
             result = {'ok': not errors, 'errors': errors}
+            if not errors:
+                acceptance_errors, verdict = validate_acceptance_final(state, draft_reply, payload)
+                errors.extend(acceptance_errors)
+                result['ok'] = not errors
+                if verdict is not None:
+                    result['acceptance'] = verdict
             if not errors and 'readback_ranges' in (payload.get('discussion_record') or {}):
                 result['discussion_readback'] = discussion_readback
         elif args.mode == 'next':
@@ -5113,6 +5409,13 @@ def main():
                 result['errors'] = errors
             else:
                 result = {'action': 'repair_state', 'errors': errors} if args.mode == 'next' else {'ok': False, 'errors': errors}
+        if (args.mode == 'next' and result.get('action') in ('start_step', 'continue_step')
+                and 'confirmed_actions' not in (state.get('execution_receipt') or {})
+                and previous is None and not (state.get('tracking_receipt') or {}).get('summary')):
+            errors.append('resume a legacy execution step from its actual previous checkpoint')
+            result = {'action': 'repair_state', 'errors': errors}
+        if args.mode == 'next' and (change := execution_plan_change(state, previous)):
+            result = change
         if (result.get('action') == 'complete' and
                 isinstance(state, dict) and
                 state.get('completion_basis') == 'user_requested'):
@@ -5154,7 +5457,8 @@ def main():
         else:
             result['scope'] = 'structure_and_changes' if previous is not None else 'structure_only'
         add_error_diagnostics(result, state, previous)
-        if args.emit_state and not errors and not result.get('original_state_errors'):
+        if (args.emit_state and not errors and not result.get('original_state_errors')
+                and result.get('action') != 'confirm_plan_change'):
             result['state'] = state
             if args.mode == 'next' and 'task_intake' in state and state.get('phase') in ('analysis', 'discussion'):
                 from discussion_record import generate_graph
@@ -5166,7 +5470,8 @@ def main():
                         {'request_plan_transition': 'plan_transition', 'paused': 'waived'}.get(result['action'], 'intake'))
                 result['task_tree'] = generate_graph('flowchart TD', state, kind, target)
         print(json.dumps(result, ensure_ascii=False))
-        safe_actions = ('paused', 'handle_interruption', 'wait_interruption', 'deliver_interruption_result', 'reconcile_interruption')
+        safe_actions = ('paused', 'handle_interruption', 'wait_interruption', 'deliver_interruption_result',
+                        'reconcile_interruption', 'confirm_plan_change')
         return bool(errors) and result.get('action') not in safe_actions
     except (OSError, RuntimeError, ValueError, TypeError) as exc:
         print(json.dumps({'ok': False, 'errors': [str(exc)]}, ensure_ascii=False))

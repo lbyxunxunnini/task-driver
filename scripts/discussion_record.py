@@ -157,7 +157,8 @@ def materialize(record, sources):
         for row in state.get(group, []):
             if 'source_ref' in row:
                 row['source'] = excerpt(row.pop('source_ref'), sources)
-            elif 'task_intake' not in state and (row.get('status') in RESOLVED or group == 'confirmed_requirements'):
+            elif ('task_intake' not in state and 'progress' not in record
+                  and (row.get('status') in RESOLVED or group == 'confirmed_requirements')):
                 raise ValueError('resolved record requires original source_ref: ' + str(row.get('id')))
             if 'constraint_source_ref' in row:
                 row['constraint_source'] = excerpt(row.pop('constraint_source_ref'), sources)
@@ -485,8 +486,8 @@ def with_record(text, record):
     return text.rstrip() + '\n\n' + canonical + '\n'
 
 
-def progress(summary, request):
-    """Update only the projection and canonical progress of the existing summary."""
+def progress(summary, request, *, project=None):
+    """Commit the execution checkpoint and its checklist in the same revision."""
     text = summary.read_text(encoding='utf-8')
     record = parse_record(text)
     expected = request.get('record_revision')
@@ -507,6 +508,24 @@ def progress(summary, request):
         raise ValueError('preserve content following the record before updating progress')
     before = before.rstrip()
     old = record.get('progress')
+    sources = checked_sources(project or summary.parent, record['sources'], summary)
+    previous = materialize(record, sources)
+    if old is None and previous.get('phase') not in ('planning', 'goals', 'execution', 'verification', 'review'):
+        # A task may have presented and confirmed its plan in chat after its last saved discussion.
+        presented = request.get('previous')
+        if (not isinstance(presented, dict) or presented.get('task_id') != state['task_id']
+                or presented.get('phase') not in ('planning', 'goals')
+                or not presented.get('plan', {}).get('presented') or not presented.get('goals', {}).get('presented')
+                or workflow.validate_previous(presented)):
+            raise ValueError('first progress requires the actual checked state of the presented plan and goals')
+        original_intake = previous.get('task_intake')
+        if original_intake and presented.get('task_intake') != original_intake:
+            raise ValueError('retain the original task intake confirmation in the planning checkpoint')
+        errors = workflow.validate_execution_confirmation(presented, state, renewing=False)
+        if errors:
+            raise ValueError('; '.join(errors))
+        record['discussion_checkpoint'] = record['state']
+        previous = presented
     if old is not None:
         if old['local_goal_id'] != snapshot['local_goal_id']:
             raise ValueError('cannot replace progress of a different local goal')
@@ -528,17 +547,59 @@ def progress(summary, request):
         if not before.endswith(suffix):
             raise ValueError('checklist changed outside the record; reconcile before writing')
         before = before[:-len(suffix)]
+        if not checkpoint_matches_progress(previous, old):
+            recovered = request.get('recovered_state')
+            if (not isinstance(recovered, dict) or recovered.get('task_id') != previous['task_id']
+                    or not workflow.nonempty_text(request.get('recovery_source'))
+                    or not checkpoint_matches_progress(recovered, old)
+                    or (any(step['status'] != 'pending' for step in old['steps'])
+                        and recovered.get('execution_begun') is not True)
+                    or workflow.validate_previous(recovered)):
+                raise ValueError('contradictory main state and progress; recover the last checked execution state')
+            record['recovered_checkpoint'] = {
+                'revision': expected, 'previous': record['state'], 'source': request['recovery_source']}
+            previous = recovered
+    if state.get('phase') not in ('execution', 'verification', 'review'):
+        raise ValueError('execution progress requires an execution, verification or review checkpoint')
+    if any(step['status'] != 'pending' for step in snapshot['steps']) and state.get('execution_begun') is not True:
+        raise ValueError('progressed steps require execution begin and its receipt')
+    if workflow.execution_plan_change(state, previous):
+        raise ValueError('confirmed execution plan changed; run next and obtain the user decision before saving progress')
+    if (old is not None and previous.get('phase') == 'execution'
+            and previous.get('execution_begun') is not True
+            and state.get('execution_begun') is True and 'goal_plan_start' in state):
+        previous = dict(previous, goal_plan_start=state['goal_plan_start'])
+    errors = workflow.validate(state, before_plan_sync=True)
+    errors.extend(workflow.validate_transition(previous, state, before_plan_sync=True))
+    if errors:
+        raise ValueError('; '.join(errors))
     if revised:
         record['progress_revision_source'] = revision_source
-    record.update(progress=snapshot, progress_plan_source=plan['evidence'], record_revision=expected + 1)
+    graph = generate_graph(record['graph_template'], state, 'discussion_report', None,
+                           dependency_labels=record.get('dependency_labels'))
+    before = GRAPH.sub(lambda _: '```mermaid\n' + graph + '\n```', before, count=1)
+    before = TABLE.sub(lambda _: generate_table(state) + '\n', before, count=1)
+    before = re.sub(r'^## 当前(?:讨论|任务)状态\n\n当前[^\n]*',
+                    lambda _: '## 当前任务状态\n\n当前动作：' + ' '.join(state['next_action'].split()),
+                    before, count=1, flags=re.M)
+    record.update(state=deepcopy(state), progress=snapshot, progress_plan_source=plan['evidence'],
+                  record_revision=expected + 1)
     data = with_record(before, record)
     if parse_record(data) != record:
         raise ValueError('invalid progress record')
     saved = atomic_write(summary, data.encode('utf-8'), expected, expected + 1).decode('utf-8')
     if saved != data:
         raise ValueError('progress readback mismatch')
+    saved_record = parse_record(saved)
     return {'ok': True, 'summary': str(summary), 'revision': expected + 1,
-            'readback': parse_record(saved)['progress'], 'checklist': workflow.tracking_list(snapshot)}
+            'readback': saved_record['progress'], 'checklist': workflow.tracking_list(snapshot)}
+
+
+def checkpoint_matches_progress(state, snapshot):
+    try:
+        return workflow.tracking_snapshot(state) == snapshot
+    except (ValueError, KeyError, TypeError):
+        return False
 
 
 def changed_readback(original, saved, previous, current, target, turn, source_paths, sources, patch):
@@ -1059,7 +1120,7 @@ def main():
             result = initialize(summary, request)
         elif args.mode == 'progress':
             request = json.load(sys.stdin) if args.request == '-' else load_json(local_path(project, args.request))
-            result = progress(summary, request)
+            result = progress(summary, request, project=project)
         elif args.mode == 'inspect':
             data = summary.read_bytes()
             canonical = parse_record(data.decode('utf-8').replace('\r\n', '\n'))
@@ -1072,6 +1133,17 @@ def main():
                 sources.append({'path': value,
                                 'lines': len(source.decode('utf-8').splitlines())})
             result = {'ok': True, 'record_revision': record_revision(canonical), 'canonical': canonical, 'sources': sources}
+            if canonical and 'progress' in canonical and not checkpoint_matches_progress(
+                    canonical['state'], canonical['progress']):
+                result.update(action='repair_state',
+                              errors=['contradictory main state and progress; recover the last checked execution state'])
+            elif canonical and 'progress' in canonical:
+                receipt = canonical['state'].get('tracking_receipt') or {}
+                if (not isinstance(receipt, dict) or receipt.get('revision') != result['record_revision']):
+                    result['tracking_sync'] = {
+                        'summary': str(summary), 'revision': result['record_revision'],
+                        'readback': canonical['progress'],
+                        'instruction': '按本次实际摘要读回和载体回执同步。受控状态保留的是写入前的回执。'}
         elif args.mode == 'prepare':
             request = json.load(sys.stdin) if args.request == '-' else load_json(local_path(project, args.request))
             result = prepare(project, summary, request)

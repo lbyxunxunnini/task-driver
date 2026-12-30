@@ -1,8 +1,8 @@
 ---
 slug: task-driver-user-88546431
 displayName: Task Driver
-version: 1.5.9
-summary: 分别跟踪验收目标和执行计划，支持用真实的原生写入回执开工、续接和收尾。
+version: 1.5.10
+summary: 按已确认的计划推进，实质变更交回用户确认，交付按当前产物的原始证据验收。
 tags: [agent, workflow, task-management]
 license: MIT
 name: task-driver
@@ -219,6 +219,8 @@ description: >-
 必须按[记录模块](references/state-recovery.md#何时建立记录)触发唯一记录，按事件更新，分别维护步骤进度与目标验证。保存失败时禁止声称成功。目标理解尚未确认或写入受限时按记录模块在上下文维护。
 
 ## 完成门槛
+
+整体验收只有通过和未通过。缺少必要证据、实际结果失败或执行状态矛盾时，交付已核实的阶段结果。验收正文按[交付检查](references/workflow-control.md#交付正文检查)核对原始证据、适用范围和当前产物。实际送达后再登记完成。
 
 正常完成前必须先[从用户要求反查实际交付](references/verification.md#执行验证)，再逐项核对验收证据，通过主模型审查且范围内没有已知缺陷或回归。必须完成必要的产物和正文交付。必要的用户验收必须通过。已开启的独立复核必须满足[审查模块的完成判据](references/review.md#结论承接)。
 

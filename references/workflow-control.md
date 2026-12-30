@@ -4,7 +4,7 @@
 
 ## 强制入口与失败关闭
 
-`workflow_control.py` 为主控提供只读结构检查，流程动作由主控决定。新任务尚无状态时，提问或派发单独获准的讨论审查前使用[开场检查](#新任务开场-intake)，禁止虚构状态调用 `next`。续接时先按[恢复边界](state-recovery.md#中断恢复)定位任务、核实前态。已有阶段状态后，主控每完成一个阶段结果，以及准备提问、展示计划或目标、启动子代理或开始执行前，必须调用 `next` 并执行返回动作。讨论最终回复和正式计划正文必须调用 `final`，[受阻状态报告](#受阻状态报告)直接发送。符合下节生成模式时，用封装同一检查的 `prepare` / `finalize` 替代本轮手工调用。准备业务执行时还必须调用 `begin`，并取得 `ok:true` 与 `execution_receipt` 后再启动第一项。
+`workflow_control.py` 为主控提供只读结构检查，流程动作由主控决定。新任务尚无状态时，提问或派发单独获准的讨论审查前使用[开场检查](#新任务开场-intake)，禁止虚构状态调用 `next`。续接时先按[恢复边界](state-recovery.md#中断恢复)定位任务、核实前态。已有阶段状态后，主控每完成一个阶段结果，以及准备提问、展示计划或目标、启动子代理或开始执行前，必须调用 `next` 并执行返回动作。讨论最终回复、正式计划正文和验收结论必须调用 `final`，[受阻状态报告](#受阻状态报告)直接发送。符合下节生成模式时，用封装同一检查的 `prepare` / `finalize` 替代本轮手工调用。准备业务执行时还必须调用 `begin`，并取得 `ok:true` 与 `execution_receipt` 后再启动第一项。
 
 脚本读取标准输入或指定 JSON；讨论阶段的 `final` 还读取指定任务摘要。`next --state -` 从标准输入读取状态。`begin` 只返回一次性结构回执。讨论阶段的手工 `final` 从 `{"previous":{...},"state":{...},"draft_reply":"最终回复草稿","discussion_handoff":{...},"discussion_record":{...}}` 读取前后状态、正文和唯一交接对象。禁止或未获准写摘要时，顶层仍须传 `"discussion_record":{"read_only_source":"实际限制及来源"}`，写入失败不适用。新旧任务均须提交完整的上一份实际检查状态。上下文遗失时，先从原任务摘要或实际历史检查记录恢复。若无法获得必需的前态，只说明核验受限和恢复所需的原始记录，不得提问推进或声称 `next` 已返回受阻。恢复后再继续讨论。禁止用本轮状态副本或只含任务 ID 的对象代替。`check` 只检查结构。手工 `final` 通过时返回完整的 `draft_reply`，主控按下节核对实发内容。失败时返回错误及适用诊断，修正后重新检查。工具返回供发送的正文，实际送达由宿主负责。通过回执只证明本次待发内容经过检查，续接时须对照实际送达消息。核对失败或缺少实际消息时保持原阶段，不能以工具回执补写送达。磁盘摘要含受控状态时，手工检查还须沿该摘要中的实读状态核对拟提交变化；调用方给出的前态不能替代磁盘读回。
 
@@ -273,7 +273,7 @@ python3 /absolute/path/task-driver/scripts/workflow_control.py next \
 将当前状态传给 `python3 scripts/workflow_control.py tracking-draft --state -`。返回 `checklist` 和规范化 `draft`，后者含 `local_goal_id`、按原序的 `steps`（id、action、status 和已有 reason、evidence、meaning_revision）、按目标 ID 索引验收条件的 `targets`。只使用安全证据引用。草稿不证明实际送达。核实真实载体及实际进度后按此结构填 `readback`，不把清单勾选当作目标验收。所有模式开工前都要实际展示完整的 `checklist`，将实发正文填入 `tracking_receipt.message`，回查真实送达位置。任一路使用对话时，后续每次同步也需提供实发正文。各模式另有以下要求。
 
 - `plan` 另填 `tool_receipt`，填实际成功回执文本。工具成功只返回空对象时保留 `tool_receipt: {}` 和 `success: true`，按 source 回查实际提交的完整列表和成功事件。不能独立查询时明确说明，不能将内部快照称作宿主读回。
-- 任一路为 `markdown` 或双原生且能持久化时，在原有受控摘要执行下列命令，标准输入为 `{"record_revision":当前整数版本,"state":当前状态对象}`。先用 `inspect` 核对任务与版本。原生计划仍要保留其工具回执，不能把摘要写入当作原生更新。摘要与执行状态的 `task_id` 必须一致，不得回退未变的已完成步骤。调整已完成内容先核实计划修订来源，旧证据保留在 `progress_history`。命令仅更新执行进度区域和受控记录，沿用并发保护，核对实际写入。将返回的绝对路径 `summary`、新版本 `revision`、`readback` 并入回执，并展示 `checklist`。旧手工摘要按原流程先无损迁移，禁止另建副本。当前开工与检查会复读磁盘，历史状态按当时的回执核对。
+- 任一路为 `markdown` 或双原生且能持久化时，在原有受控摘要执行下列命令，标准输入为 `{"record_revision":当前整数版本,"state":当前状态对象}`。先用 `inspect` 核对任务与版本。原生计划仍要保留其工具回执，不能把摘要写入当作原生更新。摘要与执行状态的 `task_id` 必须一致，不得回退未变的已完成步骤。调整已完成内容先核实计划修订来源，旧证据保留在 `progress_history`。命令在同一版本保存主状态和派生清单，沿用并发保护。首次同步时，摘要尚停在讨论的，传入实际已送达计划与目标的上一受检快照 `previous`。得到 `begin` 回执后，用 `progress` 写回回执再领取第一步。旧摘要若主状态与清单冲突，`inspect` 返回 `repair_state`。从同一任务的原始检查事件找回与清单一致、仍有效的 `recovered_state`，并用 `recovery_source` 引用实际来源。恢复后照常续接，不按清单反推授权或验收。将返回的绝对路径 `summary`、新版本 `revision`、`readback` 并入本次实际检查事件的回执，并展示 `checklist`。续接时 `inspect.tracking_sync` 返回磁盘已有的最新读回字段，可结合实际写入回执恢复。主状态中的跟踪回执是写入时已经可核实的事件，不能当成最新写入回执。旧手工摘要按原流程先无损迁移，禁止另建副本。当前开工与检查会复读磁盘，历史状态按当时的回执核对。
 - `conversation` 另填 `message`，引用实际发出且包含完整 `checklist` 的正文原文，在对话内同步保留编号目标、状态、证据与恢复点。未实际展示不能用拟发正文替代。
 
 ```bash
@@ -326,6 +326,14 @@ python3 scripts/discussion_record.py progress --project /project --summary .task
 必须按[计划覆盖核对](planning.md#正式计划的覆盖核对)整理本次展示所依据的必要行为，用 `final` 检查实际待发送的正文。首次展示正式计划时，必须使用 `planning` 阶段、尚未展示的当前状态和可核实的 `previous`。已展示后补齐或修订时，必须在 `planning` 或 `goals` 阶段沿用原展示记录及现有权限。正式修订必须在 `final` 输入中标明 `formal_plan:true`。首次展示、旧计划补齐和正式修订都必须提交 `plan_coverage`，普通内容确认无需提供。执行受阻且本轮专门补齐旧计划和目标时，必须按 `next` 返回的 `plan_supplement` 处理。一般独立查询必须沿用原分流。暂停、有阻塞待决项或仍依赖原操作时，必须先处理当前下一动作。禁止在正文送达前标记为已展示。
 
 首次送检时，含 `goals.included/excluded` 的 `state` 同时填写相同范围的 `goal_scope_baseline:{included,excluded}`。两个 `presented` 字段保持 `false`。在现有 `state`、`previous` 和 `draft_reply` 外加入 `plan_coverage`，逐项记录原始 `source`、可复现的 `trigger`、可观察的 `expected`，并关联非空编号数组 `requirement_ids`、`step_ids`、`goal_ids`。使用原要求编号，覆盖所有有效 confirmed_requirements、步骤与目标，旧记录缺号时先按真实来源建立对应。修订时沿用未变部分的关联，用户只需看变化。主控把整份计划和验收正文与来源逐项对照，核对条件、动作、结果、否定及适用边界。有缺项或反向承诺时先修正文。传顶层 `semantic_review`，填写 `target:formal_plan`、`reviewer`、实际复核依据 `source`，复核通过后填 `status:pass` 和 `actual_reply_reviewed:true`，确认 `checks.coverage_complete`、`checks.conditions_and_results_match` 以及 `checks.no_scope_drift`。脚本检查清单字段和复核回执；正文可按实际业务自然表述。
+
+## 交付正文检查
+
+在验证或审查阶段提交验收结论时，`final` 自动复用现有验收目标、证据映射、执行进度与审查要求。主控回查报告各项结论的原始输入、输出及必要状态读回，再送实际待发正文。顶层 `semantic_review` 采用 `target:acceptance`，用 `actual_reply_reviewed:true` 和 `checks.actual_evidence_checked`、`checks.claims_match_scope` 记录已核实的判断，并填写当前 `product` 与按目标索引的实际 `evidence_sources`。取得 `acceptance:passed` 后发送审核过的正文，实际送达后才登记完成。计划已将最后一步明确登记为 `plan.delivery_step_id` 且实际投递已开始时，可传同一 `delivery_step_id`，实际投递后再写 done。执行中的阶段报告、受阻或等待报告，以及用户明确要求带缺口结束的正文，核对 `checks.claims_match_scope` 与 `checks.no_acceptance_claim`，对应 `acceptance:not_passed`。用户明确要求带缺口结束时沿用 `user_requested`。
+
+已确认计划对某些条件约定特定取证方式时，可在原 `plan.acceptance_checks` 按目标 ID 和条件 ID 记录，例如 `{"G1":{"C1":{"method":"model","readback":true,"recorded_result":true}}}`。单条件默认用目标 ID。沿用已展示、已认定的必要条件。 `method` 支持 `static`、`runtime`、`model`、`simulation`、`user`，需要时附约定的 `environment` 或 `model` 标识。已有计划继续沿用原验收条件、证据映射和授权。续接旧执行步骤时，使用实际上一检查点或同一摘要读回。
+
+运行或模拟证据在现有条目中引用实际 `environment`、`input_source`、`output_source`，模型行为同时登记实际 `model` 和 `tool_events_source`。要求状态读回时填写 `readback_source`。自动化用例可令运行器输出实际 JSON 结果，以绝对路径 `result_record` 引用，由检查器复读对应条件、来源、版本、方法和原始通过或失败。该 JSON 含原证据条目的事件字段及 `goal_id`，需显式 `condition_ids`。约定 `recorded_result:true` 时必须提供这份运行结果。能够判定的失败直接使用运行器结果，其余由主控查阅原始证据判断含义。复用未受影响证据时保留原 `product`，补 `reuse:{product,source,reason}` 引用当前产物、实读依据及影响判断。
 
 ## 受阻状态报告
 

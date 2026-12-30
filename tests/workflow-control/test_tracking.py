@@ -34,6 +34,16 @@ def begin(s):
     return controller.begin_execution(s, before_execution_confirmation(s))
 
 
+def save_presented_checkpoint(path, s):
+    """Seed tests that start after the plan and goals have already been sent."""
+    records.initialize(path, dict(task_id=s['task_id'], goal='交付报表', confirmation_source=dict(
+        question='交付报表？', answer='确认', confirmed_goal='交付报表')))
+    text = path.read_text(encoding='utf-8')
+    record = records.parse_record(text)
+    record['state'] = before_execution_confirmation(s)
+    path.write_text(records.with_record(text.partition(records.START)[0], record), encoding='utf-8')
+
+
 def host_ready(mode='plan'):
     s = ready(mode)
     s.update(goal_tracking_mode='host', goal_tracking_confirmation_source='用户授权创建',
@@ -532,14 +542,13 @@ class TrackingTests(unittest.TestCase):
         for s in (host_ready(), host_ready('markdown'), ready('markdown')):
             with self.subTest(goal=s['goal_tracking_mode'], plan=s['plan_tracking_mode']), tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp).resolve() / 'task.md'
-                records.initialize(path, dict(task_id='task-a', goal='交付报表', confirmation_source=dict(
-                    question='交付报表？', answer='确认', confirmed_goal='交付报表')))
                 if s['goal_tracking_mode'] == 'markdown':
                     s.update(plan_tracking_mode='plan')
                     s['tracking_transfer']['to_plan'] = 'plan'
                     tracking_fixture(s)
                 elif s['plan_tracking_mode'] == 'plan':
                     s['tracking_checks'] = []
+                save_presented_checkpoint(path, s)
                 s['tracking_receipt'].update(records.progress(path, dict(record_revision=1, state=s)))
                 self.assertTrue(begin(s)['ok'], begin(s))
                 path.write_text(path.read_text().replace('- [ ] S1', '- [x] S1'))
@@ -610,8 +619,7 @@ class TrackingTests(unittest.TestCase):
                 current = ready(mode)
                 if mode == 'markdown':
                     path = Path(tmp).resolve() / 'task.md'
-                    records.initialize(path, dict(task_id='task-a', goal='交付报表', confirmation_source=dict(
-                        question='交付报表？', answer='确认', confirmed_goal='交付报表')))
+                    save_presented_checkpoint(path, current)
                     current['tracking_receipt'].update(records.progress(path, dict(record_revision=1, state=current)))
                 old = copy.deepcopy(current)
                 del old['goal_fallback_receipt'], old['goal_fallback_check_index']
@@ -629,6 +637,8 @@ class TrackingTests(unittest.TestCase):
                     current['tracking_receipt'].update(summary=str(path), revision=2)
                 self.assertFalse(controller.begin_execution(current, old)['ok'])
                 current['tracking_transfer'].update(notice='核实计划工具恢复，保留原目标和进度')
+                if mode == 'markdown':
+                    current['tracking_receipt'].update(records.progress(path, dict(record_revision=2, state=current)))
                 result = controller.begin_execution(current, old)
                 self.assertTrue(result['ok'], result)
 
@@ -732,9 +742,8 @@ class TrackingTests(unittest.TestCase):
     def test_markdown_round_trip_and_resume(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp).resolve() / 'task.md'
-            records.initialize(path, dict(task_id='task-a', goal='交付报表', confirmation_source=dict(
-                question='交付报表？', answer='确认', confirmed_goal='交付报表')))
             s = ready('markdown')
+            save_presented_checkpoint(path, s)
             self.assertFalse(begin(s)['ok'])
             with self.assertRaisesRegex(ValueError, 'task_id'):
                 records.progress(path, dict(record_revision=1, state=dict(s, task_id='other')))
@@ -766,6 +775,10 @@ class TrackingTests(unittest.TestCase):
                     started = begin(s)
                     self.assertTrue(started['ok'], started)
                     s.update(execution_begun=True, execution_receipt=started['execution_receipt'])
+                    self.assertEqual('repair_state', controller.route(s)['action'])
+                    saved = records.progress(path, dict(record_revision=revision, state=s))
+                    revision = saved['revision']
+                    s['tracking_receipt'].update(saved)
                     invalid = copy.deepcopy(s)
                     invalid['plan']['steps'][0].update(status='done', evidence='越过开始')
                     before = path.read_bytes()
@@ -786,7 +799,7 @@ class TrackingTests(unittest.TestCase):
                 self.assertEqual([], controller.check_live_progress(s))
                 self.assertEqual([], controller.validate_goal_tracking(s))
                 text = path.read_text()
-                self.assertEqual(1, text.count('## 执行进度'))
+                self.assertEqual(1, text.partition(records.START)[0].count('## 执行进度'))
                 self.assertEqual(s['plan']['steps'], records.parse_record(text)['progress']['steps'])
                 with self.assertRaises(ValueError):
                     records.progress(path, request)
