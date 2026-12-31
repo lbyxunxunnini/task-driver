@@ -291,6 +291,18 @@ python3 scripts/discussion_record.py progress --project /project --summary .task
 3. 通过预检后按当前 schema 提交这段 `objective`。补 `action_source`、`action_index` 和实际返回的 `receipt_source`、`receipt_index`。在 `goal_tracking_host_receipt` 保存工具原始结构化业务返回的 JSON 文本，只有确认成功的 `{"status":"active"}` 可以进入下一步。缺少独立查询时省略 `goal_tracking_host_id`、`goal_tracking_host_readback` 和 `host_review`。禁止把线程 ID、本地 ID、请求正文或回执伪装成这些字段。
 4. 活跃回执早于 `goal_plan_start` 所引用的首次 Plan 同步，随后按原步骤登记两路回执并调用 `begin`。开工回执绑定原生写入证据。续接沿用同一线程、原生回执和首次同步事件；后续 Plan 更新只变更当前计划回执。写入结果不明先查证，不能以本地降级、再次 set 或重新签发预检掩盖未知结果。仅有调用、报错、超时或返回事件位置仍属于结果未确认。任何挂起的原生操作均在现有 `operations` 中保留原事件，并登记 `host_goal_action:set|stop|replace|delete|pause`、`context_id` 和 `index`。移除已解决的旧 set 交接前，操作须保留其调用来源、状态、结果证据和随后独立核实的 `goal_followup_source`、`goal_followup_index`。观察到后续替换、删除或暂停时记录对应动作和证据，续接保留已确认的结果。用户删除仍保留 `goal_deleted_source`。禁止把这些变化当作继续写入或停止当前宿主 Goal 的许可。
 
+### 原生目标完成同步
+
+仅最终正文能交付且发送后无法再用工具时，发送前在原执行恢复点记 `delivery_pending:true`。续接由 `next` 返回 `verify_delivery` 时按[完成同步](state-recovery.md#完成同步)先核实送达。待核实期间不能登记业务完成。
+
+`status:complete` 只表示业务完成。宿主模式另记 `host_goal_completion:pending|unavailable|complete`。通过业务检查后，pending（含普通读回旧记录缺字段）由 `next` 返回 `sync_host_goal`。先核实同一任务、现行授权、目标归属及已有操作，未知结果先查，禁止重复写入。只有实交且验收全部通过才能更新。只补当前仍未完成项，已有成功依据直接核实。按实际结果更新原记录并再次调用 `next`。脚本不调用宿主工具。
+
+- 完整读回模式在最后计划同步后查询当前目标，按原映射核对每个 ID 与正文，在 `goal_tracking_host_readback` 各行保留实际状态（宿主等价完成态统一记为 `complete`，保留原始来源）。全部完成才标记完成，并填 `host_goal_completion_readback`，包含本次 `task_id`、`delivery`（本次 completion_evidence 原值）、独立读回事件 `source`、晚于 tracking_receipt 的 `index` 和 `statuses`（每个宿主 ID 到实际状态的映射）。创建事件、计划同步和送达事件均不能充当完成读回。
+- 仅回执模式按下节核实成功回执，不要求独立查询。已取得预检或已发出操作时先核实所处步骤，禁止重复停止。
+- 已删除且未获重建授权、目标已失效、带缺口结束时保留原证据，禁止关闭目标。其他确实无法安全同步的情形记 `unavailable` 和 `host_goal_unavailable_source`（实际限制及恢复条件）。`next` 返回业务 complete 时仍须核对返回的 `host_goal_completion`，只有该字段为 complete 才能报告宿主同步完成。目标内容的 `host_goal_sync` 不证明完成状态。
+
+只读、局部或范围受限时不得停止目标。业务已完成但写入受限时，`next` 返回业务 complete 和宿主 pending，恢复权限后再检查。已确认同步成功后发生删除、替换或暂停时，保留原完成记录与成功凭证，另记后续事件，按 `next` 返回的 unavailable 报告当前状态。不得在目标变更后首次补报旧目标完成。使用受控摘要时，通过 `progress` 保存送达标记、同步结果、凭证、当前限制和目标操作事件。续接读回同版状态，禁止仅替换旧快照的版本号。仅保存收尾字段时更新摘要版本，沿用未改变的计划同步事件，不虚构新的计划操作。
+
 ### 原生目标停止前预检及回执
 
 原生回执模式完成时，用 `host_goal_completion:pending|unavailable|complete` 记录实际宿主状态。本案验收通过、已实际交付并确认目标归属后，按现有完成口径提交 `status:complete`、`host_goal_completion:pending`、`goal_stop_context_source`（本线程和当前目标归属依据）与晚于最后 Plan 同步的实际 `goal_stop_check_index`，调用 `python3 scripts/workflow_control.py goal-stop-check --state -`。只有取得成功回执才能按实际 schema 调用停止工具。调用前把预检回执保留于 `goal_stop_check_receipt`。

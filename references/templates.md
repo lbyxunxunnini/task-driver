@@ -258,7 +258,9 @@ evidence_map（实际证据）：
 goal_scope_baseline：{首次送检时复制拟展示的 included/excluded，正文送达前两个 presented 均为 false；后续保留最近有效范围}
 
 current_product：{实际交付版本或运行标识}；independent_review_evidence：{开启或强制时按审查模块登记结论、覆盖与问题，在实际复核操作记录 review_checks}
+delivery_pending：{最终回复后无法调用工具时记 true，核实送达后移除}
 completion_evidence：{kind, source, product，实际送达后填写}
+host_goal_completion：{仅宿主目标，pending | unavailable | complete，按[完成同步](workflow-control.md#原生目标完成同步)附相应读回、停止回执或受限依据}
 completion_basis：{evidence | user_requested}
 completion_request_source：{用户明确要求结束时必须填写}
 completion_report：{verified_goal_ids: [...], unverified_goal_ids: [...]}

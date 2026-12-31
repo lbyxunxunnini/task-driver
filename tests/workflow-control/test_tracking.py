@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 from test_workflow_control import (SCRIPT, before_execution_confirmation, controller,
-                                   state, tracking_fixture)
+                                   observed_evidence, state, tracking_fixture)
 import discussion_record as records
 
 
@@ -34,13 +34,13 @@ def begin(s):
     return controller.begin_execution(s, before_execution_confirmation(s))
 
 
-def save_presented_checkpoint(path, s):
+def save_presented_checkpoint(path, s, *, executing=False):
     """Seed tests that start after the plan and goals have already been sent."""
     records.initialize(path, dict(task_id=s['task_id'], goal='交付报表', confirmation_source=dict(
         question='交付报表？', answer='确认', confirmed_goal='交付报表')))
     text = path.read_text(encoding='utf-8')
     record = records.parse_record(text)
-    record['state'] = before_execution_confirmation(s)
+    record['state'] = s if executing else before_execution_confirmation(s)
     path.write_text(records.with_record(text.partition(records.START)[0], record), encoding='utf-8')
 
 
@@ -102,6 +102,119 @@ def record_fallback_timeline(s, reason):
     s['tracking_transfer'].update(reason=reason, notice_index=4, transfer_index=5)
     s['tracking_receipt'].update(index=6, source='首次原生计划同步回执')
     s['goal_plan_start'] = dict(index=6, source=s['tracking_receipt']['source'], notice_index=4)
+
+
+def delivered_host(count=1):
+    items = [dict(id=f'G{i}', kind='changed', criterion=f'条件{i}', source='确认') for i in range(count)]
+    s = state(phase='execution', status='complete', decisions=[],
+              plan=dict(presented=True, evidence='计划'),
+              goals=dict(presented=True, evidence='目标', included=items,
+                         evidence_map={item['id']: [observed_evidence()] for item in items}),
+              goal_tracking_mode='host', goal_tracking_host_id='h0', goal_tracking_host_receipt='创建回执',
+              goal_tracking_host_kind='aggregate' if count == 1 else 'task_list',
+              gates=dict(plan='确认', goals='确认', execution='授权', subagents='未启用'),
+              completion_evidence='实际送达')
+    s['host_review'] = dict(result='equivalent', differences='一致', conflicts=[],
+                            mapping={f'h{i}': [item['id']] for i, item in enumerate(items)})
+    s['goal_tracking_host_readback'] = [
+        dict(host_id=f'h{i}', objective=item['criterion'], status='active') for i, item in enumerate(items)]
+    return s
+
+
+def read_back_completion(s):
+    rows = s['goal_tracking_host_readback']
+    for row in rows:
+        row['status'] = 'complete'
+    s.update(host_goal_completion='complete', host_goal_completion_readback=dict(
+        source='交付后独立查询', index=s['tracking_receipt']['index']+1, task_id=s['task_id'],
+        delivery=copy.deepcopy(s['completion_evidence']), statuses={r['host_id']: r['status'] for r in rows}))
+
+
+class GoalClosureTests(unittest.TestCase):
+    def test_resume_via_next(self):
+        prior = delivered_host()
+        def check(current, expected):
+            result = subprocess.run([sys.executable, '-B', str(SCRIPT), 'next', '--state', '-'],
+                                    input=json.dumps(dict(previous=prior, state=current)),
+                                    capture_output=True, text=True)
+            self.assertEqual(json.loads(result.stdout)['action'], expected, result.stdout)
+        pending = dict(prior, host_goal_completion='pending')
+        check(pending, 'sync_host_goal')
+        prior = pending
+        completed = copy.deepcopy(pending)
+        read_back_completion(completed)
+        check(completed, 'complete')
+        prior = completed
+        check(completed, 'complete')
+
+    def test_readback_is_bound_to_delivery_plan_and_all_ids(self):
+        for count in (1, 2):
+            s = delivered_host(count)
+            self.assertEqual('sync_host_goal', controller.route(s)['action'])
+            s['host_goal_completion'] = 'complete'
+            self.assertEqual('repair_state', controller.route(s)['action'])
+            read_back_completion(s)
+            self.assertEqual('complete', controller.route(s)['action'])
+            for key, invalid in [('delivery', {}), ('index', s['tracking_receipt']['index']),
+                                 ('task_id', 'foreign'), ('source', '创建回执'), ('statuses', {})]:
+                bad = copy.deepcopy(s)
+                bad['host_goal_completion_readback'][key] = invalid
+                self.assertEqual('repair_state', controller.route(bad)['action'])
+            s['goal_tracking_host_readback'][-1]['status'] = 'active'
+            self.assertEqual('repair_state', controller.route(s)['action'])
+
+    def test_final_message_recovery_precedes_host_sync(self):
+        delivered = delivered_host()
+        waiting = dict(delivered, status='continue', phase='verification', execution_occurred=True, delivery_pending=True)
+        waiting.pop('completion_evidence')
+        waiting.pop('completion_report')
+        self.assertEqual('verify_delivery', controller.route(waiting)['action'], controller.validate(waiting))
+        self.assertEqual('paused', controller.route(dict(waiting, status='paused'))['action'])
+        self.assertEqual('repair_state', controller.route(dict(delivered, delivery_pending=True))['action'])
+        self.assertEqual('sync_host_goal', controller.route(delivered)['action'])
+
+    def test_persisted_goal_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve() / 'task.md'
+            s = dict(delivered_host(), tracking_checks=[], host_goal_completion='pending')
+            save_presented_checkpoint(path, s, executing=True)
+
+            def persist(revision):
+                saved = records.progress(path, dict(record_revision=revision, state=s))
+                restored = records.parse_record(path.read_text(encoding='utf-8'))['state']
+                restored['tracking_receipt'].update(summary=saved['summary'], revision=saved['revision'])
+                return restored
+
+            s = persist(1)
+            self.assertEqual('sync_host_goal', controller.route(s)['action'])
+            read_back_completion(s)
+            self.assertEqual('repair_state', controller.route(s)['action'])
+            s = persist(2)
+            self.assertEqual('complete', controller.route(s)['host_goal_completion'])
+
+    def test_later_host_changes_invalidate_current_status(self):
+        prior = delivered_host()
+        read_back_completion(prior)
+        for action in ('delete', 'replace', 'pause', 'set'):
+            current = dict(prior, operations=[dict(id='O1', reference='后续操作', status='succeeded',
+                           evidence='操作成功', side_effect=True, blocks_next=False,
+                           host_goal_action=action, context_id='T1', index=7)])
+            self.assertEqual('unavailable', controller.route(current)['host_goal_completion'])
+            self.assertEqual([], controller.validate_transition(prior, current))
+            self.assertTrue(controller.validate_transition(delivered_host(), current))
+
+    def test_completion_boundaries(self):
+        s = delivered_host()
+        self.assertEqual('paused', controller.route(dict(s, status='paused'))['action'])
+        self.assertEqual('repair_state', controller.route(dict(s, completion_evidence=None))['action'])
+        deleted = dict(s, goal_deleted_source='用户已删除')
+        self.assertEqual('unavailable', controller.route(deleted).get('host_goal_completion'), controller.validate(deleted))
+        self.assertEqual([], controller.validate_transition(s, deleted))
+        blocked = dict(s, host_goal_completion='unavailable')
+        self.assertEqual('repair_state', controller.route(blocked)['action'])
+        blocked['host_goal_unavailable_source'] = '宿主明确禁止更新'
+        self.assertEqual('unavailable', controller.route(blocked)['host_goal_completion'])
+        self.assertEqual('sync_host_goal', controller.route(s)['action'])
 
 
 class TrackingTests(unittest.TestCase):
@@ -419,7 +532,7 @@ class TrackingTests(unittest.TestCase):
         self.assertIn('goal evidence missing: G1', errors)
         self.assertIn('unfinished plan steps prevent completion: S1', errors)
 
-    def test_stop_requires_evidence_same_goal_and_a_separate_complete_receipt(self):
+    def delivered_receipt(self):
         s = write_only_ready()
         result = begin(s)
         s.update(phase='verification', status='complete', execution_occurred=True,
@@ -431,6 +544,45 @@ class TrackingTests(unittest.TestCase):
         s['plan']['steps'][0].update(status='done', evidence='实际交付')
         tracking_fixture(s)
         s['tracking_receipt'].update(index=6, source='最终 Plan 同步')
+        return s
+
+    def test_goal_stop_uses_current_summary_permissions_and_operations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve() / 'task.md'
+            s = dict(self.delivered_receipt(), tracking_checks=[])
+            save_presented_checkpoint(path, s, executing=True)
+
+            def save(current, revision):
+                saved = records.progress(path, dict(state=current, record_revision=revision))
+                current['tracking_receipt'].update(summary=saved['summary'], revision=saved['revision'])
+
+            save(s, 1)
+            restricted = dict(copy.deepcopy(s), read_only=True)
+            save(restricted, 2)
+            s['tracking_receipt']['revision'] = 3
+            with self.assertRaisesRegex(ValueError, 'summary Goal state is stale'):
+                controller.goal_stop_check(s)
+            self.assertEqual('pending', controller.route(restricted)['host_goal_completion'])
+            save(s, 3)
+            self.assertEqual(7, controller.goal_stop_check(s)['index'])
+            paused = dict(copy.deepcopy(s), operations=[dict(
+                id='O1', reference='用户暂停', status='succeeded', evidence='已暂停',
+                side_effect=True, blocks_next=False, host_goal_action='pause', context_id='T1', index=7)])
+            save(paused, 4)
+            s['tracking_receipt']['revision'] = 5
+            self.assertEqual('unavailable', controller.route(paused)['host_goal_completion'])
+            with self.assertRaisesRegex(ValueError, 'summary Goal operations are stale'):
+                controller.goal_stop_check(s)
+
+    def test_stop_requires_evidence_same_goal_and_a_separate_complete_receipt(self):
+        s = self.delivered_receipt()
+        self.assertEqual('sync_host_goal', controller.route(s)['action'])
+        for flag in ('read_only', 'scope_limited', 'local_only_read_only'):
+            limited = dict(s, **{flag: True})
+            self.assertEqual('complete', controller.route(limited)['action'])
+            self.assertEqual('pending', controller.route(limited)['host_goal_completion'])
+            with self.assertRaisesRegex(ValueError, 'current scope'):
+                controller.goal_stop_check(limited)
         proof = controller.goal_stop_check(s)
         foreign = copy.deepcopy(s)
         foreign.update(read_only=True, execution_occurred=False)
@@ -466,6 +618,10 @@ class TrackingTests(unittest.TestCase):
                                              receipt_source='实际 stop 返回', action_index=8,
                                              receipt_index=9, result={'status':'complete'})
         self.assertEqual([], controller.validate(s))
+        self.assertEqual('complete', controller.route(s)['host_goal_completion'])
+        after = dict(s, goal_deleted_source='完成后用户删除')
+        self.assertEqual([], controller.validate_transition(s, after))
+        self.assertEqual('unavailable', controller.route(after).get('host_goal_completion'), controller.validate(after))
         reverted = copy.deepcopy(s)
         reverted['host_goal_completion'] = 'pending'
         reverted.pop('native_goal_stop_receipt')

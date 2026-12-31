@@ -76,6 +76,15 @@ GUIDANCE = {
         '必须在查询权限内只读核实原操作及回执。禁止将查询权限用于新操作或重试。结果未知时禁止重复执行有副作用的动作。'
     ),
     'handle_operation_failure': '原操作已失败且阻塞下一步。必须先按审查模块分类并保留失败证据。禁止重复执行或将局部任务标记为完成。',
+    'verify_delivery': (
+        '先核对本任务实际发出的最终正文与当前产物，只补缺失部分。核实后撤下 delivery_pending，'
+        '按真实送达事件补齐交付和计划证据，再按完成门槛调用 next。禁止预写已交付或索取回复。'
+    ),
+    'sync_host_goal': (
+        '业务已交付。先查同任务归属、最新授权、暂停与已有操作，禁止重建或重复写入。'
+        '可读时核对每个当前目标，只补未完成项并读回。仅回执模式先过 goal-stop-check，再核实停止回执。'
+        '无法安全同步时记录原因并保留恢复点。按实际结果更新原摘要，再跑 next，禁止为同步索取回复。'
+    ),
     'complete': (
         '完成前必须逐项检查 goals.included，核对 evidence_map 中的实际来源、当前产物或运行及观察结果是否覆盖各自的通过条件。'
         '禁止将 excluded 计入完成。证据不足时必须保持未完成。'
@@ -1350,19 +1359,26 @@ def goal_set_receipt_errors(s, *, historical=False, superseded=False):
     return []
 
 
-def receipt_only_goal_changed(s):
+def host_goal_changed(s, *, through=None):
+    """A later change invalidates current ownership, not a prior successful receipt."""
+    if through is None and s.get('goal_deleted_source') and not s.get('goal_recreate_source'):
+        return True
     handoff = s.get('native_goal_handoff')
-    if not isinstance(handoff, dict) or type(handoff.get('receipt_index')) is not int:
-        return False
-    return bool(s.get('goal_deleted_source') and not s.get('goal_recreate_source')) or any(
+    if not isinstance(handoff, dict):
+        handoff = {}
+    start = handoff.get('receipt_index' if s.get('host_goal_verification') == 'receipt_only'
+                        else 'readback_index')
+    context = handoff.get('context_id')
+    return any(
         op.get('host_goal_action') in ('set', 'replace', 'delete', 'pause')
-        and op.get('context_id') == handoff.get('context_id')
-        and type(op.get('index')) is int and op['index'] > handoff['receipt_index']
+        and (not context or op.get('context_id') == context)
+        and type(op.get('index')) is int and (type(start) is not int or op['index'] > start)
+        and (through is None or op['index'] <= through)
         and op.get('status') in ('succeeded', 'running', 'unknown')
         for op in operations_by_id(s).values())
 
 
-def goal_stop_proof(s):
+def goal_stop_proof(s, *, through=None):
     handoff = s.get('native_goal_handoff')
     receipt = s.get('tracking_receipt')
     index = s.get('goal_stop_check_index')
@@ -1372,7 +1388,7 @@ def goal_stop_proof(s):
             or not nonempty_text(source) or type(index) is not int
             or type(receipt.get('index')) is not int or index <= receipt['index']):
         raise ValueError('stop_goal requires current ownership evidence after Plan synchronization')
-    if (s.get('completion_basis', 'evidence') != 'evidence' or receipt_only_goal_changed(s)
+    if (s.get('completion_basis', 'evidence') != 'evidence' or host_goal_changed(s, through=through)
             or s.get('host_goal_sync') in ('stale', 'unavailable')):
         raise ValueError('stop_goal requires fully verified business results and the same current goal')
     return deepcopy(dict(task_id=s['task_id'], context_id=handoff.get('context_id'),
@@ -1397,7 +1413,52 @@ def goal_stop_check(s):
               + validate_execution_entry(s) + validate(s) + check_live_progress(s))
     if errors:
         raise ValueError(errors[0])
+    if execution_restricted(s) or s.get('local_only') or s.get('interruptions'):
+        raise ValueError('current scope blocks stop_goal')
     return goal_stop_proof(s)
+
+
+def host_completion_excluded(s):
+    return (s.get('completion_basis') == 'user_requested'
+            or s.get('host_goal_sync') in ('stale', 'unavailable')
+            or host_goal_changed(s))
+
+
+def host_completion_errors(s):
+    status = s.get('host_goal_completion')
+    if s.get('goal_tracking_mode') != 'host':
+        return ['native completion requires host tracking'] if status == 'complete' else []
+    if status == 'complete' and (s.get('completion_basis') == 'user_requested'
+                                 or s.get('host_goal_sync') in ('stale', 'unavailable')
+                                 or pending_goal_write(s)):
+        return ['cannot confirm completion of an unverified or changed native Goal']
+    if (status == 'unavailable' and not host_completion_excluded(s)
+            and not nonempty_text(s.get('host_goal_unavailable_source'))):
+        return ['unavailable native Goal requires host_goal_unavailable_source']
+    if s.get('host_goal_verification') == 'receipt_only':
+        return goal_stop_receipt_errors(s)
+    if status not in (None, 'pending', 'unavailable', 'complete'):
+        return ['invalid host_goal_completion']
+    if status != 'complete':
+        return []
+    proof = s.get('host_goal_completion_readback')
+    plan = s.get('tracking_receipt')
+    rows = s.get('goal_tracking_host_readback')
+    if (not isinstance(proof, dict) or not isinstance(plan, dict)
+            or not isinstance(s.get('completion_evidence'), dict)
+            or not isinstance(s.get('goals'), dict) or not isinstance(s['goals'].get('included'), list)
+            or not nonempty_text(proof.get('source'))
+            or proof['source'] in (s.get('goal_tracking_host_receipt'), plan.get('source'),
+                                   s['completion_evidence'].get('source'))
+            or type(proof.get('index')) is not int or type(plan.get('index')) is not int
+            or proof['index'] <= plan['index']
+            or proof.get('task_id') != s.get('task_id')
+            or proof.get('delivery') != s.get('completion_evidence')
+            or not host_objectives_match(s, s.get('goal_tracking_host_id'))
+            or proof.get('statuses') != {row['host_id']: 'complete' for row in rows}
+            or any(row.get('status') != 'complete' for row in rows)):
+        return ['native Goal requires a current completion readback for every host ID']
+    return []
 
 
 def goal_stop_receipt_errors(s):
@@ -1410,11 +1471,12 @@ def goal_stop_receipt_errors(s):
     original_errors = goal_set_receipt_errors(s) + goal_handoff_errors(s) + validate_execution_entry(s)
     if s.get('execution_begun') is not True or original_errors:
         return ['completed native Goal requires the original verified start and execution receipt']
+    stop = s.get('native_goal_stop_receipt')
+    end = stop.get('receipt_index') if isinstance(stop, dict) else None
     try:
-        proof = goal_stop_proof(s)
+        proof = goal_stop_proof(s, through=end if type(end) is int else None)
     except (ValueError, KeyError) as exc:
         return [str(exc)]
-    stop = s.get('native_goal_stop_receipt')
     if (s.get('goal_stop_check_receipt') != proof or not isinstance(stop, dict)
             or stop.get('context_id') != proof['context_id'] or stop.get('result') != {'status': 'complete'}
             or not all(nonempty_text(stop.get(key)) for key in ('action_source', 'receipt_source'))
@@ -1572,9 +1634,21 @@ def check_live_progress(s):
         if not records.checkpoint_matches_progress(saved, actual):
             raise ValueError('contradictory main state and progress; recover the last checked execution state')
         for key in ('phase', 'status', 'execution_begun', 'execution_receipt', 'gates', 'current_product',
-                    'completion_evidence'):
+                    'completion_evidence', 'delivery_pending', 'host_goal_completion',
+                    'host_goal_completion_readback', 'native_goal_stop_receipt', 'host_goal_unavailable_source'):
             if saved.get(key) != s.get(key):
                 raise ValueError('summary main state is stale: ' + key)
+        if s.get('status') == 'complete' and s.get('goal_tracking_mode') == 'host':
+            for key in (*EXECUTION_LIMITS, 'local_only', 'interruptions', 'completion_basis',
+                        'goal_deleted_source', 'goal_recreate_source', 'host_goal_sync',
+                        'goal_tracking_host_readback', 'host_review', 'goal_stop_check_receipt'):
+                if saved.get(key) != s.get(key):
+                    raise ValueError('summary Goal state is stale: ' + key)
+            def goal_operations(state):
+                return {ident: op for ident, op in operations_by_id(state).items() if 'host_goal_action' in op}
+
+            if goal_operations(saved) != goal_operations(s):
+                raise ValueError('summary Goal operations are stale')
         saved_goals = saved['goals']
         for key in ('acceptance_checks', 'delivery_step_id'):
             if saved['plan'].get(key) != s['plan'].get(key):
@@ -1621,7 +1695,8 @@ def validate_goal_tracking(s, allow_superseded=False, established=True, historic
     if established:
         errors.extend(tracking_errors(s))
         errors.extend(goal_handoff_errors(s))
-    acceptance_only = receipt_only and accepting_existing_results(s)
+    acceptance_only = (accepting_existing_results(s)
+                       and (receipt_only or (mode == 'host' and s.get('status') == 'complete')))
     errors.extend(goal_recreation_errors(s, allow_removed=acceptance_only))
     if 'tracking_transfer' in s and not historical and not lossless_tracking(s):
         errors.append('tracking_transfer requires lossless fallback with notice_index before transfer_index')
@@ -1633,7 +1708,7 @@ def validate_goal_tracking(s, allow_superseded=False, established=True, historic
                     or any(key in s for key in ('goal_tracking_host_readback', 'host_review'))
                     or s.get('host_goal_sync') == 'synced'):
                 errors.append('receipt_only must preserve the actual receipt without a Goal ID or readback')
-            if receipt_only_goal_changed(s) and not acceptance_only:
+            if host_goal_changed(s) and not acceptance_only:
                 errors.append('receipt_only Goal has changed; resolve its status before any further action')
             errors.extend(goal_set_receipt_errors(s, historical=historical, superseded=allow_superseded))
             return errors
@@ -1788,7 +1863,7 @@ def validate_execution_entry(s):
                           and (receipt == prior or 'confirmed_actions' not in prior and prior == {
                               key: value for key, value in receipt.items()
                               if key not in ('confirmed_actions', 'acceptance_checks', 'delivery_step_id')}))
-            if not (superseded or receipt_only_acceptance_after_deletion(s, receipt)):
+            if not (superseded or host_acceptance_after_deletion(s, receipt)):
                 errors.append('execution_receipt does not match current authorization')
     elif 'execution_begun' in s and not isinstance(s.get('execution_begun'), bool):
         errors.append('execution_begun must be boolean')
@@ -1924,8 +1999,9 @@ def execution_plan_change(state, previous=None):
     }
 
 
-def receipt_only_acceptance_after_deletion(s, receipt):
-    if (s.get('host_goal_verification') != 'receipt_only' or not accepting_existing_results(s)
+def host_acceptance_after_deletion(s, receipt):
+    if (s.get('goal_tracking_mode') != 'host' or not accepting_existing_results(s)
+            or (s.get('host_goal_verification') != 'receipt_only' and s.get('status') != 'complete')
             or not nonempty_text(s.get('goal_deleted_source')) or 'goal_recreate_source' in s):
         return False
     expected = execution_receipt(s)
@@ -2538,9 +2614,10 @@ def validate(s, *, historical_fallback=False, before_goal_write=False, before_pl
         if any(isinstance(item, dict) and item.get('status') == 'pending' and item.get('blocks_plan', True) is not False for item in items):
             errors.append('pending decisions prevent execution')
     if s.get('status') == 'complete':
+        if s.get('delivery_pending') is True:
+            errors.append('verify the actual delivery before marking business complete')
         errors.extend(completion_review_errors(s))
-        if s.get('host_goal_verification') == 'receipt_only':
-            errors.extend(goal_stop_receipt_errors(s))
+        errors.extend(host_completion_errors(s))
         if any(isinstance(op, dict) and op.get('blocks_completion', True) is not False and
                op.get('status') in ('unknown', 'running', 'failed')
                for op in operations):
@@ -3290,9 +3367,15 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
     old_set = previous.get('goal_set_check_receipt')
     new_set = current.get('goal_set_check_receipt')
     errors.extend(repeated_goal_set_errors(previous, new_set))
+    if (current.get('host_goal_completion') == 'complete' and host_goal_changed(current)
+            and previous.get('host_goal_completion') != 'complete'):
+        errors.append('cannot first claim native completion after the Goal changed')
     if (previous.get('host_goal_completion') == 'complete' and old_set == new_set
+            and (old_set is not None or (old_tracking == new_tracking
+                 and previous.get('completion_evidence') == current.get('completion_evidence')))
             and any(previous.get(key) != current.get(key) for key in (
-                'host_goal_completion', 'goal_stop_check_receipt', 'native_goal_stop_receipt'))):
+                'host_goal_completion', 'goal_stop_check_receipt', 'native_goal_stop_receipt',
+                'host_goal_completion_readback'))):
         errors.append('preserve the completed native Goal and its stop receipt')
     if (old_execution_begun and 'goal_plan_start' in previous
             and old_mode == current.get('goal_tracking_mode')
@@ -3320,7 +3403,7 @@ def validate_transition(previous, current, *, verified_corrections=(), verified_
                 or new_receipt['index'] <= old_receipt['index']
                 or new_receipt.get('source') == old_receipt.get('source')):
             errors.append('changed progress requires a newer tracking event and source')
-    acceptance_after_deletion = receipt_only_acceptance_after_deletion(
+    acceptance_after_deletion = host_acceptance_after_deletion(
         current, previous.get('execution_receipt', previous_authorization))
     if old_tracking != new_tracking and not acceptance_after_deletion:
         if old_execution_begun and not new_execution_begun and not current.get('execution_reset_source'):
@@ -3771,6 +3854,16 @@ def route(s, *, historical_view=False):
                     operation.get('status') == 'failed'):
                 return {'action': 'handle_operation_failure',
                         'reference': operation.get('reference')}
+    if status == 'complete' and s.get('goal_tracking_mode') == 'host':
+        completion = s.get('host_goal_completion') or 'pending'
+        if host_completion_excluded(s):
+            completion = 'unavailable'
+        if completion == 'pending' and (execution_restricted(s) or s.get('local_only')):
+            return {'action': 'complete', 'business_status': 'complete',
+                    'host_goal_completion': 'pending', 'reason': 'current scope blocks Goal writes'}
+        return {'action': 'sync_host_goal' if completion == 'pending' else 'complete',
+                'business_status': 'complete', 'host_goal_completion': completion,
+                'reason': s.get('host_goal_unavailable_source') if completion == 'unavailable' else None}
     if status != 'continue':
         result = {'action': status, 'reason': s.get('wait_reason')}
         if status in ('wait_user', 'wait_tool'):
@@ -3798,6 +3891,10 @@ def route(s, *, historical_view=False):
             return {'action': 'check_operation', 'reference': operation.get('reference')}
         if operation.get('status') == 'failed':
             return {'action': 'handle_operation_failure', 'reference': operation.get('reference')}
+    if (s.get('delivery_pending') is True and s.get('execution_begun') is True
+            and s['phase'] in ('execution', 'verification', 'review') and not s.get('local_only')
+            and not accepting_superseded(s)):
+        return {'action': 'verify_delivery'}
     if accepting_superseded(s):
         if s.get('local_only') and s.get('local_done'):
             return {'action': 'local_complete' if s.get('coverage_checked') else 'check_coverage'}
